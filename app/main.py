@@ -456,6 +456,12 @@ def unique_disk_name(original: str) -> str:
     return candidate
 
 
+def disk_name_conflict(original: str) -> bool:
+    """uploads 目录里是否已存在同名文件（预留位，供重名提示判断）。"""
+    stem, ext = public_name_parts(original)
+    return (UPLOADS_DIR / f'{stem}{ext}').exists()
+
+
 RESERVED_PUBLIC_NAMES = {'', 'api', 'static', 'admin', 'files', 'file', 'i', 'ws', 'favicon.ico'}
 
 
@@ -683,6 +689,7 @@ def save_upload_meta(upload_id: str, meta: dict):
 
 def finalize_uploaded_file(user: sqlite3.Row, original: str, source: Path, mime: str, content: str, preview_source: Optional[Path] = None, private: int = 0, reply_to_id: Optional[str] = None):
     original=safe_name(original or 'file'); stored=unique_disk_name(original); dest=UPLOADS_DIR/stored
+    if stored != original: original=stored  # 显示名与磁盘名一致（重名加序号后同步）
     shutil.move(str(source), dest)
     size=dest.stat().st_size; kind=file_kind(original,mime); preview_path=make_preview(dest,kind)
     # 预览图一律用后端 ffmpeg 生成（不再采用前端 canvas poster，标已废弃）。
@@ -1185,6 +1192,28 @@ async def send_message(request: Request):
         await hub.broadcast({'type':'message','message':msg})
     return {'ok':True,'message':msg}
 
+@app.post('/api/upload/check')
+async def upload_check_names(request: Request):
+    """上传前批量检查同名：返回与网盘已有文件同名的条目及建议新名。
+    批内同名也按顺序算冲突（第二个同名文件会提示）。"""
+    u=require_user(request); data=await request.json()
+    names=[safe_name(str(n)) for n in (data.get('names') or []) if isinstance(n,str) and str(n).strip()]
+    used={p.name for p in UPLOADS_DIR.iterdir() if p.is_file()}
+    conflicts=[]
+    for idx, name in enumerate(names, 1):
+        stem, ext = public_name_parts(name)
+        candidate=f'{stem}{ext}'
+        if candidate in used:
+            i=1; suggested=f'{stem} ({i}){ext}'
+            while suggested in used:
+                i+=1; suggested=f'{stem} ({i}){ext}'
+            conflicts.append({'name':name,'suggested':suggested,'index':idx})
+            used.add(suggested)
+        else:
+            used.add(candidate)
+    return {'ok':True,'conflicts':conflicts}
+
+
 @app.post('/api/upload-session')
 async def create_upload_session(request: Request):
     u=require_user(request); cleanup_tmp_uploads(); data=await request.json()
@@ -1275,6 +1304,7 @@ def cancel_upload_session(upload_id: str, request: Request):
 @app.post('/api/upload')
 async def upload(request: Request, file: UploadFile = File(...), preview: Optional[UploadFile] = File(None), content: str = Form(''), private: str = Form('')):
     u=require_user(request); original=safe_name(file.filename or 'file'); stored=unique_disk_name(original); dest=UPLOADS_DIR/stored
+    if stored != original: original=stored  # 显示名与磁盘名一致（重名加序号后同步）
     lim=get_setting('upload_size_limit','0')
     if lim and lim.isdigit() and int(lim)>0: lim_bytes=int(lim)*1024*1024
     else: lim_bytes=0

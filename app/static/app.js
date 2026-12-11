@@ -315,10 +315,10 @@ async function renderP2pUserList(){
     document.addEventListener('click',h);
   },0);
 }
-$('#imageInput').onchange=e=>{const fs=Array.from(e.target.files||[]); if(fs.length){attachQueue=attachQueue.concat(fs)} renderAttachPreview()}
-$('#cameraInput').onchange=e=>{const fs=Array.from(e.target.files||[]); if(fs.length){attachQueue=attachQueue.concat(fs)} renderAttachPreview()}
-$('#fileInput').onchange=e=>{const fs=Array.from(e.target.files||[]); if(fs.length){attachQueue=attachQueue.concat(fs)} renderAttachPreview()}
-$('#attachPreview').onclick=e=>{const rm=e.target.closest('[data-attach-rm]'); if(rm){const i=+rm.dataset.attachRm; attachQueue.splice(i,1); renderAttachPreview(); return} if(e.target.closest('#cancelAttach')){ if(currentUpload) cancelUpload(); else clearAttach() }}
+$('#imageInput').onchange=e=>{const fs=Array.from(e.target.files||[]); if(fs.length){attachQueue=attachQueue.concat(fs)} renderAttachPreview(); updateSendBtnState()}
+$('#cameraInput').onchange=e=>{const fs=Array.from(e.target.files||[]); if(fs.length){attachQueue=attachQueue.concat(fs)} renderAttachPreview(); updateSendBtnState()}
+$('#fileInput').onchange=e=>{const fs=Array.from(e.target.files||[]); if(fs.length){attachQueue=attachQueue.concat(fs)} renderAttachPreview(); updateSendBtnState()}
+$('#attachPreview').onclick=e=>{const rm=e.target.closest('[data-attach-rm]'); if(rm){const i=+rm.dataset.attachRm; attachQueue.splice(i,1); renderAttachPreview(); updateSendBtnState(); return} if(e.target.closest('#cancelAttach')){ if(currentUpload) cancelUpload(); else clearAttach() }}
 function autoGrowTextarea(el){ if(!el) return; el.style.height='auto'; const max=Math.floor(window.innerHeight*0.72); el.style.height=Math.min(el.scrollHeight+8,max)+'px'; el.style.overflowY=el.scrollHeight>max?'auto':'hidden' }
 
 function updateSendBtnState(){
@@ -388,8 +388,38 @@ async function pauseUpload(){if(!currentUpload)return; currentUpload.status='pau
 async function resumeUpload(){if(!currentUpload||currentUpload.status!=='paused')return; currentUpload.status='uploading'; $('#sendBtn').disabled=true; try{const d=await runUploadLoop(); if(d&&d.message){upsertMessage(d.message,{forceScroll:true}); ($('#messageInput').value='',clearDraft()); autoGrowComposer()}}catch(e){if(e.aborted&&currentUpload&&currentUpload.status==='pausing'){currentUpload.status='paused'; setUploadProgress({name:currentUpload.file.name,loaded:currentUpload.loadedBytes,total:currentUpload.file.size,phase:'已停止',speed:0,status:'paused'}); $('#sendBtn').disabled=false}else if(!e.canceled){toast('继续上传失败'); $('#sendBtn').disabled=false}}}
 async function cancelUpload(){const u=currentUpload; if(!u){clearAttach(); setUploadProgress(null); return} u.canceled=true; u.status='canceled'; u.xhr?.abort(); if(u.uploadId){try{await api(`/api/upload-session/${u.uploadId}/cancel`,{method:'POST',body:'{}'})}catch{}} currentUpload=null; clearAttach(); setUploadProgress(null); $('#sendBtn').disabled=false; toast('已取消上传')}
 $('#uploadProgress').onclick=e=>{if(e.target.closest('[data-upload-pause]')) pauseUpload(); if(e.target.closest('[data-upload-resume]')) resumeUpload(); if(e.target.closest('[data-upload-cancel]')) cancelUpload(); if(e.target.closest('[data-upload-retry]')) retryFailed(); if(e.target.closest('[data-upload-dismiss]')){failedBatch=null; setUploadProgress(null);}};
+async function checkUploadConflicts(files){
+  try{
+    const d=await api('/api/upload/check',{method:'POST',body:JSON.stringify({names:files.map(f=>f.name)})});
+    return (d&&d.conflicts)||[];
+  }catch(e){ return []; }
+}
+function askUploadConflicts(conflicts){
+  return new Promise(resolve=>{
+    const shown=conflicts.slice(0,20);
+    const rows=shown.map(c=>`<div class="conflict-row"><span class="conflict-old"><b class="conflict-index">${c.index||''}</b><span class="conflict-name">${escapeHtml(c.name)}</span></span><svg class="conflict-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h14"/><path d="m13 6 6 6-6 6"/></svg><span class="conflict-new">${escapeHtml(c.suggested)}</span></div>`).join('');
+    const more=conflicts.length>shown.length?`<p class="conflict-tip conflict-more">另有 ${conflicts.length-shown.length} 个同名文件，同样按序号另存。</p>`:'';
+    const dlg=document.createElement('dialog');
+    dlg.className='dialog conflict-dialog';
+    dlg.innerHTML=`<div class="dialog-card conflict-card">
+      <h2 class="conflict-title"><svg class="conflict-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3h6.5L19 7.5V17a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14.5 3v4.5H19"/><path d="M4 8v11a2 2 0 0 0 2 2h9"/></svg><span>已有同名文件</span></h2>
+      <p class="conflict-tip">网盘里已存在下面这些文件名。加序号上传会保留原文件，新文件将以带序号的名字保存。</p>
+      <div class="conflict-list">${rows}</div>${more}
+      <div class="dialog-actions"><button type="button" class="ghost" data-conflict="cancel">取消</button><button type="button" class="primary" data-conflict="ok">加序号上传</button></div>
+    </div>`;
+    let done=false;
+    const finish=ok=>{ if(done) return; done=true; try{dlg.close()}catch{} dlg.remove(); setModalLock(); resolve(ok) };
+    dlg.addEventListener('click',e=>{ const b=e.target.closest('[data-conflict]'); if(!b) return; finish(b.dataset.conflict==='ok') });
+    dlg.addEventListener('cancel',e=>{ e.preventDefault(); finish(false) });
+    document.body.appendChild(dlg);
+    bindContainedScroll(dlg.querySelector('.conflict-list'));
+    showDialog(dlg);
+  });
+}
 async function runUploadQueue(files, text, priv){
   // 串行排队：逐个上传，文字只跟第一个。失败跳过继续，收集失败项。
+  const conflicts=await checkUploadConflicts(files);
+  if(conflicts.length && !(await askUploadConflicts(conflicts))) throw Object.assign(new Error('canceled'),{canceled:true});
   const failed=[]; let okCount=0;
   for(let i=0;i<files.length;i++){
     const f=files[i]; uploadQueueLabel=files.length>1?`${i+1}/${files.length}`:'';
@@ -1541,6 +1571,7 @@ document.addEventListener('click', e => {
     var fs=pick(e); if(!fs.length) return;
     attachQueue=attachQueue.concat(fs);
     renderAttachPreview();
+    updateSendBtnState();
     var ta=$('#messageInput'); if(ta) ta.focus();
     toast(fs.length>1 ? ('已添加 '+fs.length+' 个文件，点发送上传') : ('已添加「'+fs[0].name+'」，点发送上传'));
   });

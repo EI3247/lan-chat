@@ -2361,3 +2361,21 @@ body.private-mode .composer #sendBtn.has-content{
 .files-page .file-menu{margin:2px 0 0}
 @media(max-width:720px){.files-page .file-item{padding:8px}.files-page .file-icon{width:36px;height:36px;flex-basis:36px}.files-page .file-info .fn{font-size:13px}.files-page .file-item .actions a,.files-page .file-item .actions button{font-size:11.5px;min-height:29px;padding:5px 10px}}
 
+
+/* 上传同名文件提示 */
+.conflict-dialog .conflict-card{width:min(560px,calc(100vw - 28px))}
+.conflict-dialog .dialog-actions{gap:12px}
+.conflict-dialog .dialog-actions button{font-weight:700}
+.conflict-dialog .dialog-actions .ghost{color:#4b5568;border-color:rgba(102,119,153,.4)}
+.conflict-title{display:flex;align-items:center;gap:9px;margin:0 0 2px}
+.conflict-icon{width:22px;height:22px;flex:0 0 22px;color:var(--primary);stroke-width:1.9}
+.conflict-tip{font-size:14px;line-height:1.7;color:#4f5a6b;margin:0}
+.conflict-list{display:grid;gap:8px;max-height:min(52dvh,360px);overflow:auto;overscroll-behavior:contain;padding:2px}
+.conflict-row{display:grid;grid-template-columns:minmax(0,1fr) 22px minmax(0,1fr);gap:10px;align-items:center;padding:12px 13px;border:1px solid var(--line);border-radius:14px;background:rgba(248,250,252,.8);font-size:13.5px}
+.conflict-old{display:flex;align-items:center;gap:8px;min-width:0;color:#4b5568}
+.conflict-old .conflict-index{flex:0 0 auto;display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 5px;border-radius:7px;background:rgba(79,124,255,.11);color:#3355d8;font-size:11.5px;font-weight:800;line-height:1;text-decoration:none}
+.conflict-old .conflict-name{min-width:0;text-decoration:line-through;text-decoration-color:rgba(75,85,104,.4);overflow-wrap:anywhere}
+.conflict-new{color:var(--primary);font-weight:700;overflow-wrap:anywhere}
+.conflict-arrow{width:16px;height:16px;color:rgba(79,124,255,.62);justify-self:center}
+.conflict-more{margin:0}
+@media(max-width:720px){.conflict-row{grid-template-columns:1fr;gap:4px;padding:10px 11px}.conflict-arrow{transform:rotate(90deg);justify-self:start}.conflict-dialog .dialog-actions button{min-height:44px}}
