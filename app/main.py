@@ -444,6 +444,18 @@ def safe_name(name: str) -> str:
     return name[:180] or 'file'
 
 
+def unique_disk_name(original: str) -> str:
+    """落盘名直接用原始文件名（便于在 data/uploads 里直接找到）；
+    同目录重名时追加序号 (1)/(2)…，扩展名不变。"""
+    stem, ext = public_name_parts(original)
+    candidate = f'{stem}{ext}'
+    i = 1
+    while (UPLOADS_DIR / candidate).exists():
+        candidate = f'{stem} ({i}){ext}'
+        i += 1
+    return candidate
+
+
 RESERVED_PUBLIC_NAMES = {'', 'api', 'static', 'admin', 'files', 'file', 'i', 'ws', 'favicon.ico'}
 
 
@@ -670,7 +682,7 @@ def save_upload_meta(upload_id: str, meta: dict):
 
 
 def finalize_uploaded_file(user: sqlite3.Row, original: str, source: Path, mime: str, content: str, preview_source: Optional[Path] = None, private: int = 0, reply_to_id: Optional[str] = None):
-    original=safe_name(original or 'file'); ext=Path(original).suffix.lower(); stored=f"{uuid.uuid4().hex}{ext}"; dest=UPLOADS_DIR/stored
+    original=safe_name(original or 'file'); stored=unique_disk_name(original); dest=UPLOADS_DIR/stored
     shutil.move(str(source), dest)
     size=dest.stat().st_size; kind=file_kind(original,mime); preview_path=make_preview(dest,kind)
     # 预览图一律用后端 ffmpeg 生成（不再采用前端 canvas poster，标已废弃）。
@@ -1262,7 +1274,7 @@ def cancel_upload_session(upload_id: str, request: Request):
 
 @app.post('/api/upload')
 async def upload(request: Request, file: UploadFile = File(...), preview: Optional[UploadFile] = File(None), content: str = Form(''), private: str = Form('')):
-    u=require_user(request); original=safe_name(file.filename or 'file'); ext=Path(original).suffix.lower(); stored=f"{uuid.uuid4().hex}{ext}"; dest=UPLOADS_DIR/stored
+    u=require_user(request); original=safe_name(file.filename or 'file'); stored=unique_disk_name(original); dest=UPLOADS_DIR/stored
     lim=get_setting('upload_size_limit','0')
     if lim and lim.isdigit() and int(lim)>0: lim_bytes=int(lim)*1024*1024
     else: lim_bytes=0

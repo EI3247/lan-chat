@@ -198,7 +198,7 @@ All runtime data is persisted in the `./data` directory:
 ```
 data/
 ├── chat.db          # SQLite database (Users, messages, file metadata)
-├── uploads/         # User uploaded file storage
+├── uploads/         # User uploaded file storage (stored under original filenames)
 ├── quick_drop/      # Quick drop directory (dropped files display directly without DB records)
 ├── previews/        # Auto-generated image and video thumbnails
 ├── avatars/         # Custom user avatars
