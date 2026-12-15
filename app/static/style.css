@@ -2379,3 +2379,7 @@ body.private-mode .composer #sendBtn.has-content{
 .conflict-arrow{width:16px;height:16px;color:rgba(79,124,255,.62);justify-self:center}
 .conflict-more{margin:0}
 @media(max-width:720px){.conflict-row{grid-template-columns:1fr;gap:4px;padding:10px 11px}.conflict-arrow{transform:rotate(90deg);justify-self:start}.conflict-dialog .dialog-actions button{min-height:44px}}
+
+/* 网盘页预览区用块级布局：img 的 width:100% 在图片加载前即可算出高度（配合 aspect-ratio 占位），避免瀑布流重排闪动 */
+.files-page .file-preview{display:block!important}
+.files-page .file-preview img{display:block!important}

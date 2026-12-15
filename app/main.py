@@ -41,10 +41,11 @@ DB_PATH = DATA_DIR / 'chat.db'
 SITE_TITLE = os.getenv('LANCHAT_SITE_TITLE', 'LAN Chat')
 WELCOME = os.getenv('LANCHAT_WELCOME', '局域网聊天室')
 FILES_TITLE = os.getenv('LANCHAT_FILES_TITLE', '文件目录')
-APP_VERSION = "20261215123000"
-APP_UPDATED_AT = "2026-12-15 12:30"
+APP_VERSION = "20261215140000"
+APP_UPDATED_AT = "2026-12-15 14:00"
 APP_TAG = "v2.6.3"   # 与 GitHub Release 的 tag 对齐，用于后台「检查更新」比对
 APP_CHANGELOG = [
+    '修复：网盘页首次进入时视频/图片缩略图加载导致瀑布流重排闪动——上传时记录尺寸、加宽高比占位并把预览区改为块级布局。',
     '优化：消息列表批量取数（固定 4 次查询）、文件列表一次取回消息 id；访问态写入节流 60 秒。',
     '安全：登录/恢复身份限流；头像上传限图片格式与 5MB；消息与文本编辑长度上限；搜索 LIKE 转义；分片大小校验与元数据加锁；置顶仅限正常群聊消息。',
     '前端：抽公共 common.js（三页重复的灯箱/弹窗/弹窗锁/图标/高亮/文本查看等）；置顶条 15 秒节流；P2P 收到新请求时若已有传输则自动拒绝。',
@@ -228,6 +229,10 @@ def init_db():
     cols = [r['name'] for r in con.execute('PRAGMA table_info(files)').fetchall()]
     if 'public_name' not in cols:
         con.execute('ALTER TABLE files ADD COLUMN public_name TEXT')
+    if 'width' not in cols:
+        con.execute('ALTER TABLE files ADD COLUMN width INTEGER')
+    if 'height' not in cols:
+        con.execute('ALTER TABLE files ADD COLUMN height INTEGER')
     con.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_files_public_name_active ON files(public_name) WHERE deleted=0 AND public_name IS NOT NULL')
     # 私人模式：messages.private（0=群聊 1=仅本人可见）。老数据默认 0=群聊。
     mcols = [r['name'] for r in con.execute('PRAGMA table_info(messages)').fetchall()]
@@ -620,6 +625,26 @@ def make_video_preview(path: Path) -> Optional[str]:
     return None
 
 
+def measure_image_dims(path: Path):
+    """读取图片/预览图的像素尺寸；读不出（视频源、SVG、缺 Pillow）返回 (None, None)。"""
+    if Image is None or not path:
+        return (None, None)
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+            return (int(w), int(h)) if w and h else (None, None)
+    except Exception:
+        return (None, None)
+
+
+def media_dims(kind: str, source: Path, preview_rel: Optional[str]):
+    """前端网盘/聊天预览实际显示的图：有预览图用预览图，否则用原图（仅图片/视频）。"""
+    if kind not in ('image', 'video'):
+        return (None, None)
+    target = (DATA_DIR / preview_rel) if preview_rel else source
+    return measure_image_dims(target)
+
+
 def make_preview(path: Path, kind: str) -> Optional[str]:
     if kind == 'video':
         return make_video_preview(path)
@@ -654,7 +679,7 @@ def file_public(row: Optional[sqlite3.Row]) -> Optional[dict]:
     # 兼容旧记录：功能上线前上传的 txt/md/json 等在数据库里可能还是 file
     if kind == 'file':
         kind = file_kind(r.get('original_name',''), r.get('mime'))
-    return {'id':r['id'],'user_id':r.get('user_id'),'name':r['original_name'],'public_name':public_name,'mime':r.get('mime'),'size':r.get('size',0),'kind':kind,'url':f"/api/file/{r['id']}/download",'view_url':f"/api/file/{r['id']}/view",'page_url':public_url,'public_url':public_url,'public_view_url':public_url,'public_download_url':f"/file/{r['id']}/download",'preview_url':preview_url,'public_preview_url':f"/file/{r['id']}/preview" if r.get('preview_path') else None,'admin_view_url':f"/api/admin/file/{r['id']}/raw",'admin_download_url':f"/api/admin/file/{r['id']}/download",'admin_preview_url':f"/api/admin/file/{r['id']}/preview" if r.get('preview_path') else None,'admin_page_url':f"/api/admin/file/{r['id']}/raw",'created_at':r['created_at']}
+    return {'id':r['id'],'user_id':r.get('user_id'),'name':r['original_name'],'public_name':public_name,'mime':r.get('mime'),'size':r.get('size',0),'kind':kind,'url':f"/api/file/{r['id']}/download",'view_url':f"/api/file/{r['id']}/view",'page_url':public_url,'public_url':public_url,'public_view_url':public_url,'public_download_url':f"/file/{r['id']}/download",'preview_url':preview_url,'public_preview_url':f"/file/{r['id']}/preview" if r.get('preview_path') else None,'admin_view_url':f"/api/admin/file/{r['id']}/raw",'admin_download_url':f"/api/admin/file/{r['id']}/download",'admin_preview_url':f"/api/admin/file/{r['id']}/preview" if r.get('preview_path') else None,'admin_page_url':f"/api/admin/file/{r['id']}/raw",'created_at':r['created_at'],'width':r.get('width'),'height':r.get('height')}
 
 
 def _reply_public(con, row):
@@ -785,6 +810,7 @@ def finalize_uploaded_file(user: sqlite3.Row, original: str, source: Path, mime:
     if stored != original: original=stored  # 显示名与磁盘名一致（重名加序号后同步）
     shutil.move(str(source), dest)
     size=dest.stat().st_size; kind=file_kind(original,mime); preview_path=make_preview(dest,kind)
+    img_w, img_h = media_dims(kind, dest, preview_path)
     # 预览图一律用后端 ffmpeg 生成（不再采用前端 canvas poster，标已废弃）。
     if preview_source is not None and preview_source.exists():
         try: preview_source.unlink()
@@ -792,7 +818,7 @@ def finalize_uploaded_file(user: sqlite3.Row, original: str, source: Path, mime:
     fid=str(uuid.uuid4()); mid=str(uuid.uuid4()); rel=str(dest.relative_to(DATA_DIR)); now=now_iso()
     is_private=1 if private else 0
     try:
-        con=db(); public_name=make_public_name(con, original, fid); con.execute('INSERT INTO files(id,user_id,original_name,stored_name,public_name,path,preview_path,mime,size,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(fid,user['id'],original,stored,public_name,rel,preview_path,mime,size,kind,now))
+        con=db(); public_name=make_public_name(con, original, fid); con.execute('INSERT INTO files(id,user_id,original_name,stored_name,public_name,path,preview_path,mime,size,kind,created_at,width,height) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(fid,user['id'],original,stored,public_name,rel,preview_path,mime,size,kind,now,img_w,img_h))
         con.execute('INSERT INTO messages(id,user_id,content,msg_type,file_id,private,reply_to_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',(mid,user['id'],content,kind,fid,is_private,reply_to_id,now,now))
         con.commit(); row=con.execute('SELECT * FROM messages WHERE id=?',(mid,)).fetchone(); con.close()
     except Exception:
@@ -1449,11 +1475,12 @@ async def upload(request: Request, file: UploadFile = File(...), preview: Option
         raise
     mime=file.content_type or mimetypes.guess_type(original)[0] or 'application/octet-stream'; kind=file_kind(original,mime)
     preview_path=await asyncio.to_thread(make_preview, dest, kind)
+    img_w, img_h=await asyncio.to_thread(media_dims, kind, dest, preview_path)
     # 预览图一律用后端 ffmpeg 生成；忽略前端传来的 preview（canvas poster 已废弃）。
     _=preview
     fid=str(uuid.uuid4()); mid=str(uuid.uuid4()); rel=str(dest.relative_to(DATA_DIR))
     is_private=1 if truthy(private) else 0
-    con=db(); public_name=make_public_name(con, original, fid); con.execute('INSERT INTO files(id,user_id,original_name,stored_name,public_name,path,preview_path,mime,size,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(fid,u['id'],original,stored,public_name,rel,preview_path,mime,size,kind,now_iso()))
+    con=db(); public_name=make_public_name(con, original, fid); con.execute('INSERT INTO files(id,user_id,original_name,stored_name,public_name,path,preview_path,mime,size,kind,created_at,width,height) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(fid,u['id'],original,stored,public_name,rel,preview_path,mime,size,kind,now_iso(),img_w,img_h))
     con.execute('INSERT INTO messages(id,user_id,content,msg_type,file_id,private,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',(mid,u['id'],content,kind,fid,is_private,now_iso(),now_iso()))
     con.commit(); row=con.execute('SELECT * FROM messages WHERE id=?',(mid,)).fetchone(); con.close()
     msg=message_public(row)

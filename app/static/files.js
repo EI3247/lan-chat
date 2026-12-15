@@ -1,8 +1,9 @@
 let fileMode=(localStorage.getItem('lanchat_mode')==='private')?'private':'public';
 function updateFileModeUI(){const priv=fileMode==='private'; const seg=$('#fileModeSeg'); if(seg){seg.querySelectorAll('[data-mode-opt]').forEach(b=>b.classList.toggle('active',b.dataset.modeOpt===fileMode));} document.body.classList.toggle('private-mode',priv);}
+function previewAr(f){const w=Number(f.width)||0,h=Number(f.height)||0;return (w>0&&h>0)?` style="aspect-ratio:${w}/${h}"`:''}
 function preview(f){
-  if(f.kind==='image') return `<div class="file-preview"><img class="zoomable" data-full="${f.public_view_url||f.view_url||f.url}" src="${f.preview_url||f.public_view_url||f.view_url||f.url}" loading="lazy" alt="${esc(f.name)}"></div>`;
-  if(f.kind==='video'){const poster=f.public_preview_url||f.preview_url||'';return `<button type="button" class="file-preview video-thumb ${poster?'':'no-poster'}" data-video-open="${f.public_view_url||f.view_url||f.url}" data-poster="${poster}" aria-label="播放视频">${poster?`<img src="${poster}" alt="${esc(f.name)}" loading="lazy" onerror="this.style.display='none'">`:''}<span class="video-placeholder">${fiImg(f.name,f.kind)}</span><span class="play-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></span></button>`;}
+  if(f.kind==='image') return `<div class="file-preview"><img class="zoomable" data-full="${f.public_view_url||f.view_url||f.url}" src="${f.preview_url||f.public_view_url||f.view_url||f.url}" loading="lazy" alt="${esc(f.name)}"${previewAr(f)}></div>`;
+  if(f.kind==='video'){const poster=f.public_preview_url||f.preview_url||'';return `<button type="button" class="file-preview video-thumb ${poster?'':'no-poster'}" data-video-open="${f.public_view_url||f.view_url||f.url}" data-poster="${poster}" aria-label="播放视频">${poster?`<img src="${poster}" alt="${esc(f.name)}" loading="lazy" onerror="this.style.display='none'"${previewAr(f)}>`:''}<span class="video-placeholder">${fiImg(f.name,f.kind)}</span><span class="play-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></span></button>`;}
   if(f.kind==='audio') return `<div class="file-preview"><audio src="${f.public_view_url||f.view_url||f.url}" controls preload="metadata"></audio></div>`;
   if(f.kind==='text') return ''; // 文本/普通文件无预览块（非媒体类型不显示多余 emoji）
   return '';
