@@ -12,6 +12,7 @@ import hashlib
 import mimetypes
 import subprocess
 import asyncio
+import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Optional
@@ -40,10 +41,17 @@ DB_PATH = DATA_DIR / 'chat.db'
 SITE_TITLE = os.getenv('LANCHAT_SITE_TITLE', 'LAN Chat')
 WELCOME = os.getenv('LANCHAT_WELCOME', '局域网聊天室')
 FILES_TITLE = os.getenv('LANCHAT_FILES_TITLE', '文件目录')
-APP_VERSION = "20261018231800"
-APP_UPDATED_AT = "2026-10-18 23:18"
+APP_VERSION = "20261215123000"
+APP_UPDATED_AT = "2026-12-15 12:30"
 APP_TAG = "v2.6.3"   # 与 GitHub Release 的 tag 对齐，用于后台「检查更新」比对
 APP_CHANGELOG = [
+    '优化：消息列表批量取数（固定 4 次查询）、文件列表一次取回消息 id；访问态写入节流 60 秒。',
+    '安全：登录/恢复身份限流；头像上传限图片格式与 5MB；消息与文本编辑长度上限；搜索 LIKE 转义；分片大小校验与元数据加锁；置顶仅限正常群聊消息。',
+    '前端：抽公共 common.js（三页重复的灯箱/弹窗/弹窗锁/图标/高亮/文本查看等）；置顶条 15 秒节流；P2P 收到新请求时若已有传输则自动拒绝。',
+    '新增 Pillow 与 pillow-heif 离线 wheel，HEIC/HEIF 图片可生成预览（此前常量返回空）。',
+    '修复：WebSocket 校验登录版本与用户存在性（改密后旧连接/旧 token 不再可用），断开即清理连接；匿名连接不再能接收群聊消息。',
+    '修复：私人文件的文本在线查看未做可见性校验；他人资料页泄露最近 IP；回复可引用他人私人消息；后台清理临时碎片会删掉进行中的上传会话。',
+    '修复：文件页/后台页文本查看调用未定义的 escapeHtml/errText 导致打开失败；P2P 直传拥塞时跳过分片导致文件损坏；置顶轮播切回群聊后不再轮播。',
     '修复：compose 中需支持显式留空的变量由 ${VAR:-默认} 改为 ${VAR-默认}（带冒号时空值会被当未设置），海外服务器设 APT_MIRROR= 跳过 apt 换源、密码留空免密现在真正生效。',
     '修复批次：Dockerfile 端口与 compose 对齐为 1111、apt 换源改为可选构建参数；清理未使用导入。',
     '新增 install.sh：部署时一条命令同时装好 lan-chat 命令行工具并启动容器，装完即可在宿主机任意目录使用 lan-chat。',
@@ -79,6 +87,11 @@ SECRET_KEY = os.getenv('LANCHAT_SECRET_KEY', 'lan-chat-dev-secret')
 ACCESS_PASSWORD = os.getenv('LANCHAT_ACCESS_PASSWORD', 'lan1111')
 ADMIN_PASSWORD = os.getenv('LANCHAT_ADMIN_PASSWORD', 'admin')
 ADMIN_MAGIC_CODE = os.getenv('LANCHAT_ADMIN_MAGIC_CODE', 'change-me')
+MAX_CONTENT_LEN = 20000
+MAX_TEXT_FILE_BYTES = 5 * 1024 * 1024
+AVATAR_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
+AVATAR_MAX_BYTES = 5 * 1024 * 1024
+_upload_meta_lock = threading.Lock()
 
 for d in [DATA_DIR, UPLOADS_DIR, AVATARS_DIR, PREVIEWS_DIR, TMP_UPLOADS_DIR, QUICK_DROP_DIR]:
     d.mkdir(parents=True, exist_ok=True)
@@ -89,7 +102,13 @@ app = FastAPI(title='LAN Chat')
 async def no_cache_middleware(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path
-    if path in ['/', '/files', '/admin', '/favicon.ico', '/manifest.json'] or path.startswith('/static/'):
+    if path.startswith('/static/'):
+        # 带 ?v= 的静态资源内容不会变，长缓存；未带版本号的（如 icons/*.svg）1 小时
+        if request.query_params.get('v'):
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        else:
+            response.headers['Cache-Control'] = 'public, max-age=3600'
+    elif path in ['/', '/files', '/admin', '/favicon.ico', '/manifest.json']:
         response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
@@ -135,6 +154,21 @@ TEXT_EXTS = {'.txt','.md','.markdown','.log','.json','.jsonl','.xml','.yaml','.y
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
+
+
+def truthy(v) -> bool:
+    """JSON 布尔 / 数字 / 常见字符串真值；字符串 'false'/'0' 不算真。"""
+    if isinstance(v, bool): return v
+    if isinstance(v, (int, float)): return v != 0
+    return str(v).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def like_pattern(q: str) -> str:
+    """LIKE 转义（配合 SQL 的 ESCAPE 子句）。"""
+    q = (q or '').replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    return f'%{q}%'
+
+
 
 
 def db():
@@ -367,17 +401,11 @@ def replace_old_auto_nicknames(con: sqlite3.Connection):
             idx += 1
 
 def client_ip(request: Request) -> str:
-    return request.headers.get('x-forwarded-for', request.client.host if request.client else '').split(',')[0].strip()
-
-def is_intranet_ip(ip: str) -> bool:
-    # 判断是否局域网私有段（真正的内网直连，如 192.168.x / 10.x / 172.16-31.x）。
-    import ipaddress
-    if not ip: return False
-    try:
-        a = ipaddress.ip_address(ip)
-        return a.is_private and not a.is_loopback
-    except Exception:
-        return False
+    # request.client.host 由 uvicorn --proxy-headers 按 X-Forwarded-For 解析；拿不到时回退取 XFF 最后一项
+    if request.client and request.client.host:
+        return request.client.host
+    xff = request.headers.get('x-forwarded-for', '')
+    return xff.split(',')[-1].strip() if xff else ''
 
 def ip_label(ip: str) -> str:
     # 直接原样显示 IP（不做内/外网文字替换）。
@@ -385,7 +413,8 @@ def ip_label(ip: str) -> str:
 
 @app.get('/api/whoami')
 def whoami(request: Request):
-    # 诊断：看 frp 到底透传了什么 IP。
+    # 诊断：看 frp 到底透传了什么 IP。仅管理员可用。
+    require_admin(request)
     return {
         'client_host': request.client.host if request.client else None,
         'x_forwarded_for': request.headers.get('x-forwarded-for'),
@@ -402,8 +431,34 @@ def get_current_user(request: Request) -> Optional[sqlite3.Row]:
     if not uid: return None
     con = db(); row = con.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
     if row:
-        con.execute('UPDATE users SET last_seen_at=?, last_ip=? WHERE id=?', (now_iso(), client_ip(request), uid)); con.commit()
+        ip = client_ip(request)
+        stale = True
+        last = row['last_seen_at']
+        if last:
+            try:
+                stale = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() >= 60
+            except Exception:
+                stale = True
+        if stale or (row['last_ip'] or '') != ip:
+            con.execute('UPDATE users SET last_seen_at=?, last_ip=? WHERE id=?', (now_iso(), ip, uid)); con.commit()
     con.close(); return row
+
+
+_rate_hits: dict[str, list[float]] = {}
+
+
+def _rate_ok(key: str, limit: int, window: float = 60.0) -> bool:
+    """滑动窗口限流：同一 key 在 window 秒内最多 limit 次。内存字典超 2000 项时清理过期键。"""
+    now = time.time()
+    if len(_rate_hits) > 2000:
+        for k in [k for k, v in list(_rate_hits.items()) if not v or now - v[-1] >= 300]:
+            _rate_hits.pop(k, None)
+    hits = [t for t in _rate_hits.get(key, []) if now - t < window]
+    if len(hits) >= limit:
+        _rate_hits[key] = hits
+        return False
+    hits.append(now); _rate_hits[key] = hits
+    return True
 
 
 def require_user(request: Request) -> sqlite3.Row:
@@ -454,12 +509,6 @@ def unique_disk_name(original: str) -> str:
         candidate = f'{stem} ({i}){ext}'
         i += 1
     return candidate
-
-
-def disk_name_conflict(original: str) -> bool:
-    """uploads 目录里是否已存在同名文件（预留位，供重名提示判断）。"""
-    stem, ext = public_name_parts(original)
-    return (UPLOADS_DIR / f'{stem}{ext}').exists()
 
 
 RESERVED_PUBLIC_NAMES = {'', 'api', 'static', 'admin', 'files', 'file', 'i', 'ws', 'favicon.ico'}
@@ -518,13 +567,6 @@ def file_kind(filename: str, mime: Optional[str]) -> str:
     if ext in AUDIO_EXTS or m.startswith('audio/'): return 'audio'
     if ext in TEXT_EXTS or m.startswith('text/') or m in {'application/json','application/xml','application/javascript','application/x-sh','application/yaml','application/x-yaml'}: return 'text'
     return 'file'
-
-
-def _preview_score(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except Exception:
-        return 0
 
 
 def _frame_brightness(path: Path, t: str) -> float:
@@ -588,7 +630,7 @@ def make_preview(path: Path, kind: str) -> Optional[str]:
     try:
         im = Image.open(path)
         im.thumbnail((1600,1600))
-        out = PREVIEWS_DIR / f'{path.stem}.png'
+        out = PREVIEWS_DIR / f'{uuid.uuid4().hex}.png'
         im.save(out, 'PNG')
         return str(out.relative_to(DATA_DIR))
     except Exception:
@@ -615,23 +657,22 @@ def file_public(row: Optional[sqlite3.Row]) -> Optional[dict]:
     return {'id':r['id'],'user_id':r.get('user_id'),'name':r['original_name'],'public_name':public_name,'mime':r.get('mime'),'size':r.get('size',0),'kind':kind,'url':f"/api/file/{r['id']}/download",'view_url':f"/api/file/{r['id']}/view",'page_url':public_url,'public_url':public_url,'public_view_url':public_url,'public_download_url':f"/file/{r['id']}/download",'preview_url':preview_url,'public_preview_url':f"/file/{r['id']}/preview" if r.get('preview_path') else None,'admin_view_url':f"/api/admin/file/{r['id']}/raw",'admin_download_url':f"/api/admin/file/{r['id']}/download",'admin_preview_url':f"/api/admin/file/{r['id']}/preview" if r.get('preview_path') else None,'admin_page_url':f"/api/admin/file/{r['id']}/raw",'created_at':r['created_at']}
 
 
-def message_public(row: sqlite3.Row) -> dict:
-    con = db()
-    user = con.execute('SELECT * FROM users WHERE id=?', (row['user_id'],)).fetchone()
-    f = con.execute('SELECT * FROM files WHERE id=?', (row['file_id'],)).fetchone() if row['file_id'] else None
-    file_user = con.execute('SELECT nickname FROM users WHERE id=?', (f['user_id'],)).fetchone() if f else None
-    reply_msg = None
+def _reply_public(con, row):
     reply_to_id = row['reply_to_id'] if 'reply_to_id' in row.keys() else None
-    if reply_to_id:
-        r_row = con.execute('SELECT m.*, u.nickname FROM messages m LEFT JOIN users u ON m.user_id=u.id WHERE m.id=?', (reply_to_id,)).fetchone()
-        if r_row:
-            rf = con.execute('SELECT * FROM files WHERE id=?', (r_row['file_id'],)).fetchone() if r_row['file_id'] else None
-            r_snippet = '（已撤回）' if r_row['withdrawn'] else (r_row['content'] or (f"[{file_kind(rf['original_name'], rf['mime'])}] {rf['original_name']}" if rf else ''))
-            reply_msg = {'id': r_row['id'], 'user_id': r_row['user_id'], 'nickname': r_row['nickname'] or '未知用户', 'snippet': r_snippet[:100], 'withdrawn': bool(r_row['withdrawn'])}
-    con.close()
+    if not reply_to_id:
+        return None
+    r_row = con.execute('SELECT m.*, u.nickname FROM messages m LEFT JOIN users u ON m.user_id=u.id WHERE m.id=? AND (m.private=0 OR m.user_id=?)', (reply_to_id, row['user_id'])).fetchone()
+    if not r_row:
+        return None
+    rf = con.execute('SELECT * FROM files WHERE id=?', (r_row['file_id'],)).fetchone() if r_row['file_id'] else None
+    r_snippet = '（已撤回）' if r_row['withdrawn'] else (r_row['content'] or (f"[{file_kind(rf['original_name'], rf['mime'])}] {rf['original_name']}" if rf else ''))
+    return {'id': r_row['id'], 'user_id': r_row['user_id'], 'nickname': r_row['nickname'] or '未知用户', 'snippet': r_snippet[:100], 'withdrawn': bool(r_row['withdrawn'])}
+
+
+def _message_dict(row, user, f, file_uploader, reply_msg) -> dict:
     fd = file_public(f)
     if fd:
-        fd['uploader'] = file_user['nickname'] if file_user else '未知用户'
+        fd['uploader'] = file_uploader or '未知用户'
     return {
         'id': row['id'],
         'user': user_public(user) if user else None,
@@ -639,7 +680,7 @@ def message_public(row: sqlite3.Row) -> dict:
         'content': row['content'],
         'msg_type': row['msg_type'],
         'file': fd,
-        'reply_to_id': reply_to_id,
+        'reply_to_id': row['reply_to_id'] if 'reply_to_id' in row.keys() else None,
         'reply': reply_msg,
         'pinned': bool(row['pinned']) if 'pinned' in row.keys() else False,
         'private': bool(row['private']) if 'private' in row.keys() else False,
@@ -651,10 +692,62 @@ def message_public(row: sqlite3.Row) -> dict:
     }
 
 
-def visible_file_ids_for_users(con: sqlite3.Connection) -> set[str]:
-    # 普通用户侧只展示仍被未撤回消息引用的文件。后台不使用这个过滤。
-    rows = con.execute('SELECT DISTINCT file_id FROM messages WHERE deleted=0 AND withdrawn=0 AND file_id IS NOT NULL').fetchall()
-    return {r['file_id'] for r in rows}
+def message_public(row: sqlite3.Row) -> dict:
+    con = db()
+    try:
+        user = con.execute('SELECT * FROM users WHERE id=?', (row['user_id'],)).fetchone()
+        f = con.execute('SELECT * FROM files WHERE id=?', (row['file_id'],)).fetchone() if row['file_id'] else None
+        file_user = con.execute('SELECT nickname FROM users WHERE id=?', (f['user_id'],)).fetchone() if f else None
+        reply_msg = _reply_public(con, row)
+    finally:
+        con.close()
+    return _message_dict(row, user, f, file_user['nickname'] if file_user else None, reply_msg)
+
+
+def messages_public(rows) -> list[dict]:
+    """批量序列化消息：固定 4 条查询取回 user/file/reply，不再每条消息新建连接。"""
+    rows = list(rows)
+    if not rows:
+        return []
+    reply_ids = {r['reply_to_id'] for r in rows if 'reply_to_id' in r.keys() and r['reply_to_id']}
+    file_ids = {r['file_id'] for r in rows if r['file_id']}
+    con = db()
+    try:
+        reply_rows = {}
+        if reply_ids:
+            ph = ','.join('?' * len(reply_ids))
+            for rr in con.execute(f'SELECT * FROM messages WHERE id IN ({ph})', tuple(reply_ids)).fetchall():
+                reply_rows[rr['id']] = rr
+            file_ids |= {rr['file_id'] for rr in reply_rows.values() if rr['file_id']}
+        files = {}
+        if file_ids:
+            ph = ','.join('?' * len(file_ids))
+            for f in con.execute(f'SELECT * FROM files WHERE id IN ({ph})', tuple(file_ids)).fetchall():
+                files[f['id']] = f
+        uids = {r['user_id'] for r in rows} | {rr['user_id'] for rr in reply_rows.values()} | {f['user_id'] for f in files.values()}
+        users = {}
+        if uids:
+            ph = ','.join('?' * len(uids))
+            for u in con.execute(f'SELECT * FROM users WHERE id IN ({ph})', tuple(uids)).fetchall():
+                users[u['id']] = u
+    finally:
+        con.close()
+    out = []
+    for row in rows:
+        user = users.get(row['user_id'])
+        f = files.get(row['file_id']) if row['file_id'] else None
+        file_user = users.get(f['user_id']) if f else None
+        reply_msg = None
+        reply_to_id = row['reply_to_id'] if 'reply_to_id' in row.keys() else None
+        rr = reply_rows.get(reply_to_id) if reply_to_id else None
+        if rr is not None and ((rr['private'] or 0) == 0 or rr['user_id'] == row['user_id']):
+            rf = files.get(rr['file_id']) if rr['file_id'] else None
+            r_author = users.get(rr['user_id'])
+            r_snippet = '（已撤回）' if rr['withdrawn'] else (rr['content'] or (f"[{file_kind(rf['original_name'], rf['mime'])}] {rf['original_name']}" if rf else ''))
+            reply_msg = {'id': rr['id'], 'user_id': rr['user_id'], 'nickname': (r_author['nickname'] if r_author else None) or '未知用户', 'snippet': r_snippet[:100], 'withdrawn': bool(rr['withdrawn'])}
+        out.append(_message_dict(row, user, f, file_user['nickname'] if file_user else None, reply_msg))
+    return out
+
 
 def cleanup_tmp_uploads(max_age_seconds: int = 24*3600):
     try:
@@ -698,9 +791,14 @@ def finalize_uploaded_file(user: sqlite3.Row, original: str, source: Path, mime:
         except Exception: pass
     fid=str(uuid.uuid4()); mid=str(uuid.uuid4()); rel=str(dest.relative_to(DATA_DIR)); now=now_iso()
     is_private=1 if private else 0
-    con=db(); public_name=make_public_name(con, original, fid); con.execute('INSERT INTO files(id,user_id,original_name,stored_name,public_name,path,preview_path,mime,size,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(fid,user['id'],original,stored,public_name,rel,preview_path,mime,size,kind,now))
-    con.execute('INSERT INTO messages(id,user_id,content,msg_type,file_id,private,reply_to_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',(mid,user['id'],content,kind,fid,is_private,reply_to_id,now,now))
-    con.commit(); row=con.execute('SELECT * FROM messages WHERE id=?',(mid,)).fetchone(); con.close()
+    try:
+        con=db(); public_name=make_public_name(con, original, fid); con.execute('INSERT INTO files(id,user_id,original_name,stored_name,public_name,path,preview_path,mime,size,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(fid,user['id'],original,stored,public_name,rel,preview_path,mime,size,kind,now))
+        con.execute('INSERT INTO messages(id,user_id,content,msg_type,file_id,private,reply_to_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',(mid,user['id'],content,kind,fid,is_private,reply_to_id,now,now))
+        con.commit(); row=con.execute('SELECT * FROM messages WHERE id=?',(mid,)).fetchone(); con.close()
+    except Exception:
+        try: dest.unlink(missing_ok=True)
+        except Exception: pass
+        raise
     return message_public(row), is_private
 
 class Hub:
@@ -868,6 +966,8 @@ def api_config(request: Request):
 
 @app.post('/api/login')
 async def login(request: Request):
+    if not _rate_ok('login:ip:' + (client_ip(request) or '?'), 10, 60):
+        raise HTTPException(429, '尝试太频繁，请稍后再试')
     data = await request.json()
     if not verify_password(str(data.get('password','')), get_setting('access_password_hash')):
         raise HTTPException(403, '密码不对')
@@ -977,26 +1077,24 @@ async def save_identity(request: Request):
         out['reauthed'] = True
     return out
 
-_recover_hits: dict[str, list[float]] = {}
-def _recover_rate_ok(ip: str) -> bool:
-    # 同 IP 每分钟 ≤ 5 次恢复尝试。
-    now = time.time(); win = 60.0; lim = 5
-    hits = [t for t in _recover_hits.get(ip, []) if now - t < win]
-    if len(hits) >= lim:
-        _recover_hits[ip] = hits; return False
-    hits.append(now); _recover_hits[ip] = hits; return True
+def _recover_rate_ok(ip: str, code: str = '') -> bool:
+    # 同 IP 每分钟 ≤ 5 次；同一身份码 ≤ 10 次；全局 ≤ 60 次（防伪造 XFF 绕过 IP 维度）
+    if not _rate_ok('recover:ip:' + (ip or '?'), 5, 60): return False
+    if code and not _rate_ok('recover:code:' + code, 10, 60): return False
+    if not _rate_ok('recover:all', 60, 60): return False
+    return True
 
 @app.post('/api/identity/recover')
 async def recover_identity(request: Request):
     # 用身份码(+密码) 恢复/绑定旧身份：合并当前 uid 的消息/文件到目标 uid，删当前 uid，cookie 切目标。
     cur = require_user(request); data = await request.json()
     ip = client_ip(request)
-    if not _recover_rate_ok(ip):
-        raise HTTPException(429, '尝试太频繁，请稍后再试')
     code = str(data.get('id_code') or '').strip()[:60]
     secret = str(data.get('secret') or '')
     if not code:
         raise HTTPException(400, '请输入身份码')
+    if not _recover_rate_ok(ip, code):
+        raise HTTPException(429, '尝试太频繁，请稍后再试')
     con=db(); target=con.execute('SELECT * FROM users WHERE id_code=?', (code,)).fetchone(); con.close()
     if not target:
         raise HTTPException(404, '身份码不存在')
@@ -1045,6 +1143,12 @@ async def profile(request: Request):
     avatar_type = data.get('avatar_type') or u['avatar_type']; avatar_value = data.get('avatar_value') or u['avatar_value']
     if avatar_type not in ['preset','upload']: avatar_type='preset'
     if avatar_type == 'preset' and avatar_value not in PRESET_AVATARS: avatar_value = PRESET_AVATARS[0]
+    if avatar_type == 'upload':
+        avatar_value = safe_name(str(avatar_value))
+        if not (AVATARS_DIR / avatar_value).is_file():
+            avatar_type = u['avatar_type']; avatar_value = u['avatar_value']
+            if avatar_type == 'upload' and not (AVATARS_DIR / safe_name(str(avatar_value))).is_file():
+                avatar_type = 'preset'; avatar_value = PRESET_AVATARS[0]
     rerr = nickname_rule_error(nickname)
     if rerr: raise HTTPException(400, rerr)
     con=db()
@@ -1059,10 +1163,21 @@ async def profile(request: Request):
 async def upload_avatar(request: Request, file: UploadFile = File(...)):
     u = require_user(request)
     name = safe_name(file.filename or 'avatar')
-    ext = Path(name).suffix.lower() or '.bin'
+    ext = Path(name).suffix.lower()
+    if ext not in AVATAR_EXTS:
+        raise HTTPException(400, '头像仅支持 png / jpg / webp / gif 格式')
     stored = f"{uuid.uuid4().hex}{ext}"
     dest = AVATARS_DIR / stored
-    with dest.open('wb') as out: shutil.copyfileobj(file.file, out)
+    total = 0
+    with dest.open('wb') as out:
+        while True:
+            buf = await file.read(1024 * 1024)
+            if not buf: break
+            total += len(buf)
+            if total > AVATAR_MAX_BYTES:
+                dest.unlink(missing_ok=True)
+                raise HTTPException(413, '头像文件超过 5MB 上限')
+            out.write(buf)
     con=db(); con.execute('UPDATE users SET avatar_type=?, avatar_value=?, updated_at=? WHERE id=?',('upload',stored,now_iso(),u['id'])); con.commit(); con.close()
     return {'ok': True, 'avatar_value': stored, 'avatar_url': f'/api/avatar/{stored}'}
 
@@ -1070,7 +1185,7 @@ async def upload_avatar(request: Request, file: UploadFile = File(...)):
 def avatar(name: str):
     p = AVATARS_DIR / safe_name(name)
     if not p.exists(): raise HTTPException(404)
-    return FileResponse(p)
+    return harden_inline(FileResponse(p), mimetypes.guess_type(p.name)[0])
 
 
 @app.get('/api/users/{uid}/profile')
@@ -1085,17 +1200,16 @@ def user_profile(uid: str, request: Request, limit: int = 300):
     else:
         rows=con.execute('SELECT * FROM messages WHERE user_id=? AND deleted=0 AND private=0 ORDER BY created_at DESC LIMIT ?', (uid,limit)).fetchall()
     con.close()
-    return {
-        'user': {
-            **user_public(u),
-            'created_at': u['created_at'],
-            'updated_at': u['updated_at'],
-            'last_seen_at': u['last_seen_at'],
-            'last_ip': ip_label(u['last_ip']),
-            'online': hub.is_online(uid),
-        },
-        'messages': [message_public(r) for r in rows]
+    info = {
+        **user_public(u),
+        'created_at': u['created_at'],
+        'updated_at': u['updated_at'],
+        'last_seen_at': u['last_seen_at'],
+        'online': hub.is_online(uid),
     }
+    if me['id'] == uid:
+        info['last_ip'] = ip_label(u['last_ip'])
+    return {'user': info, 'messages': messages_public(rows)}
 
 @app.get('/api/users/online')
 def users_online(request: Request):
@@ -1129,33 +1243,33 @@ def list_messages(request: Request, before: Optional[str]=None, after: Optional[
         if start: extra+=' AND created_at>=?'; ea.append(start)
         if end: extra+=' AND created_at<=?'; ea.append(end)
         rows=con.execute(f'SELECT * FROM messages WHERE {cond}{extra} ORDER BY created_at ASC LIMIT ?', (*base,*ea,limit)).fetchall()
-        con.close(); return {'messages':[message_public(r) for r in rows]}
+        con.close(); return {'messages': messages_public(rows)}
     # 2) around 模式：以某条消息为中心，前后各 limit/2 条（用于搜索跳转带上下文）
     if around:
         half=max(10,limit//2)
-        anchor=con.execute('SELECT created_at FROM messages WHERE id=?',(around,)).fetchone()
+        anchor=con.execute(f'SELECT created_at FROM messages WHERE id=? AND {cond}',(around,*base)).fetchone()
         if anchor:
             ac=anchor['created_at']
             older=con.execute(f'SELECT * FROM messages WHERE {cond} AND created_at<=? ORDER BY created_at DESC LIMIT ?', (*base,ac,half)).fetchall()
             newer=con.execute(f'SELECT * FROM messages WHERE {cond} AND created_at>? ORDER BY created_at ASC LIMIT ?', (*base,ac,half)).fetchall()
             merged=list(reversed(older))+list(newer)
-            con.close(); return {'messages':[message_public(r) for r in merged], 'around': around}
+            con.close(); return {'messages': messages_public(merged), 'around': around}
     # 3) 向上翻页：before 游标
     if before:
         rows=con.execute(f'SELECT * FROM messages WHERE {cond} AND created_at < (SELECT created_at FROM messages WHERE id=?) ORDER BY created_at DESC LIMIT ?', (*base,before,limit)).fetchall()
     elif after:
         rows=con.execute(f'SELECT * FROM messages WHERE {cond} AND created_at > (SELECT created_at FROM messages WHERE id=?) ORDER BY created_at ASC LIMIT ?', (*base,after,limit)).fetchall()
-        con.close(); return {'messages':[message_public(r) for r in rows]}
+        con.close(); return {'messages': messages_public(rows)}
     else:
         rows=con.execute(f'SELECT * FROM messages WHERE {cond} ORDER BY created_at DESC LIMIT ?', (*base,limit)).fetchall()
-    con.close(); return {'messages':[message_public(r) for r in reversed(rows)]}
+    con.close(); return {'messages': messages_public(reversed(rows))}
 
 @app.get('/api/search')
 def search(request: Request, q: str='', limit: int=60, scope: str='public'):
     u=require_user(request); q=(q or '').strip(); limit=max(1,min(limit,200))
     if not q:
         return {'messages': [], 'files': []}
-    like=f'%{q}%'
+    like=like_pattern(q)
     con=db()
     # 按视图隔离：群聊=private=0；私人=自己的 private=1。
     if scope=='private':
@@ -1164,27 +1278,32 @@ def search(request: Request, q: str='', limit: int=60, scope: str='public'):
     else:
         mcond='deleted=0 AND withdrawn=0 AND private=0'; margs=[]
         fsub='SELECT DISTINCT file_id FROM messages WHERE deleted=0 AND withdrawn=0 AND private=0 AND file_id IS NOT NULL'; fsubargs=[]
-    mrows=con.execute(f'SELECT * FROM messages WHERE {mcond} AND content LIKE ? ORDER BY created_at DESC LIMIT ?', (*margs, like, limit)).fetchall()
+    mrows=con.execute(f"SELECT * FROM messages WHERE {mcond} AND content LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?", (*margs, like, limit)).fetchall()
     frows=con.execute(f'''SELECT files.*, users.nickname FROM files LEFT JOIN users ON files.user_id=users.id
-        WHERE files.deleted=0 AND files.original_name LIKE ?
+        WHERE files.deleted=0 AND files.original_name LIKE ? ESCAPE '\\'
           AND files.id IN ({fsub})
         ORDER BY files.created_at DESC LIMIT ?''', (like, *fsubargs, limit)).fetchall()
     con.close()
     files=[]
     for r in frows:
         d=file_public(r); d['uploader']=r['nickname']; files.append(d)
-    return {'messages': [message_public(r) for r in mrows], 'files': files, 'q': q}
+    return {'messages': messages_public(mrows), 'files': files, 'q': q}
 
 @app.post('/api/messages')
 async def send_message(request: Request):
     u=require_user(request); data=await request.json(); content=str(data.get('content',''))
+    if len(content) > MAX_CONTENT_LEN: raise HTTPException(400, f'消息内容过长（上限 {MAX_CONTENT_LEN} 字）')
     # 后台快捷暗号：内容完全等于暗号时，不存库/不广播，直接升级为管理员并提示前端跳转。
     magic=get_setting('admin_magic_code', ADMIN_MAGIC_CODE)
     if magic and content.strip()==magic:
         resp=JSONResponse({'ok':True,'admin_redirect':True})
         resp.set_cookie('lanchat_admin', make_cookie({'admin':True,'v':get_setting('admin_version','1')}), max_age=10*365*24*3600, httponly=True, samesite='lax')
         return resp
-    mid=str(uuid.uuid4()); is_private=1 if data.get('private') else 0; reply_to_id=str(data.get('reply_to_id') or '').strip() or None; con=db(); con.execute('INSERT INTO messages(id,user_id,content,msg_type,private,reply_to_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',(mid,u['id'],content,'text',is_private,reply_to_id,now_iso(),now_iso())); con.commit(); row=con.execute('SELECT * FROM messages WHERE id=?',(mid,)).fetchone(); con.close()
+    mid=str(uuid.uuid4()); is_private=1 if truthy(data.get('private')) else 0; reply_to_id=str(data.get('reply_to_id') or '').strip() or None; con=db()
+    if reply_to_id:
+        ok=con.execute('SELECT 1 FROM messages WHERE id=? AND deleted=0 AND (private=0 OR user_id=?)',(reply_to_id,u['id'])).fetchone()
+        if not ok: reply_to_id=None
+    con.execute('INSERT INTO messages(id,user_id,content,msg_type,private,reply_to_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',(mid,u['id'],content,'text',is_private,reply_to_id,now_iso(),now_iso())); con.commit(); row=con.execute('SELECT * FROM messages WHERE id=?',(mid,)).fetchone(); con.close()
     msg=message_public(row)
     if is_private:
         await hub.broadcast_private({'type':'message','message':msg}, u['id'])
@@ -1223,7 +1342,7 @@ async def create_upload_session(request: Request):
     lim=get_setting('upload_size_limit','0')
     if lim and lim.isdigit() and int(lim)>0 and total_size > int(lim)*1024*1024:
         raise HTTPException(413, f'文件大小超过限制({lim}MB)')
-    meta={'id':upload_id,'user_id':u['id'],'name':safe_name(str(data.get('name') or 'file')),'size':total_size,'mime':str(data.get('mime') or 'application/octet-stream'),'content':str(data.get('content') or ''),'private':1 if data.get('private') else 0,'chunk_size':chunk_size,'created_at':now_iso(),'received':[]}
+    meta={'id':upload_id,'user_id':u['id'],'name':safe_name(str(data.get('name') or 'file')),'size':total_size,'mime':str(data.get('mime') or 'application/octet-stream'),'content':str(data.get('content') or ''),'private':1 if truthy(data.get('private')) else 0,'chunk_size':chunk_size,'created_at':now_iso(),'received':[]}
     save_upload_meta(upload_id, meta)
     return {'ok': True, 'upload_id': upload_id, 'received': []}
 
@@ -1244,9 +1363,17 @@ async def upload_session_chunk(upload_id: str, request: Request, index: int = Fo
         while True:
             buf=await chunk.read(1024*1024)
             if not buf: break
-            written += len(buf); out.write(buf)
+            written += len(buf)
+            if written > chunk_size:
+                out.close(); tmp.unlink(missing_ok=True)
+                raise HTTPException(400, '分片大小超过 chunk_size')
+            out.write(buf)
     tmp.replace(part)
-    received=set(int(x) for x in meta.get('received', [])); received.add(idx); meta['received']=sorted(received); meta['updated_at']=now_iso(); save_upload_meta(upload_id, meta)
+    # 同一会话的 meta.json 读改写加锁，避免并发分片互相覆盖 received 列表
+    with _upload_meta_lock:
+        meta=load_upload_meta(upload_id)
+        if meta.get('user_id') != u['id']: raise HTTPException(403)
+        received=set(int(x) for x in meta.get('received', [])); received.add(idx); meta['received']=sorted(received); meta['updated_at']=now_iso(); save_upload_meta(upload_id, meta)
     return {'ok': True, 'received': meta['received'], 'written': written}
 
 @app.post('/api/upload-session/{upload_id}/preview')
@@ -1286,7 +1413,7 @@ async def complete_upload_session(upload_id: str, request: Request):
     if meta.get('preview_file'):
         pp=d/meta['preview_file']
         if pp.exists(): preview_source=pp
-    msg, is_private=finalize_uploaded_file(u, meta.get('name') or 'file', assembled, meta.get('mime') or 'application/octet-stream', meta.get('content') or '', preview_source, 1 if meta.get('private') else 0)
+    msg, is_private=await asyncio.to_thread(finalize_uploaded_file, u, meta.get('name') or 'file', assembled, meta.get('mime') or 'application/octet-stream', meta.get('content') or '', preview_source, 1 if meta.get('private') else 0)
     shutil.rmtree(d, ignore_errors=True)
     if is_private:
         await hub.broadcast_private({'type':'message','message':msg}, u['id'])
@@ -1309,19 +1436,23 @@ async def upload(request: Request, file: UploadFile = File(...), preview: Option
     if lim and lim.isdigit() and int(lim)>0: lim_bytes=int(lim)*1024*1024
     else: lim_bytes=0
     size=0
-    with dest.open('wb') as out:
-        while True:
-            chunk=await file.read(1024*1024)
-            if not chunk: break
-            size += len(chunk); out.write(chunk)
-            if lim_bytes and size>lim_bytes:
-                dest.unlink(missing_ok=True)
-                raise HTTPException(413, f'文件大小超过限制({lim}MB)')
-    mime=file.content_type or mimetypes.guess_type(original)[0] or 'application/octet-stream'; kind=file_kind(original,mime); preview_path=make_preview(dest,kind)
+    try:
+        with dest.open('wb') as out:
+            while True:
+                chunk=await file.read(1024*1024)
+                if not chunk: break
+                size += len(chunk); out.write(chunk)
+                if lim_bytes and size>lim_bytes:
+                    raise HTTPException(413, f'文件大小超过限制({lim}MB)')
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    mime=file.content_type or mimetypes.guess_type(original)[0] or 'application/octet-stream'; kind=file_kind(original,mime)
+    preview_path=await asyncio.to_thread(make_preview, dest, kind)
     # 预览图一律用后端 ffmpeg 生成；忽略前端传来的 preview（canvas poster 已废弃）。
     _=preview
     fid=str(uuid.uuid4()); mid=str(uuid.uuid4()); rel=str(dest.relative_to(DATA_DIR))
-    is_private=1 if str(private) in ('1','true','True','on') else 0
+    is_private=1 if truthy(private) else 0
     con=db(); public_name=make_public_name(con, original, fid); con.execute('INSERT INTO files(id,user_id,original_name,stored_name,public_name,path,preview_path,mime,size,kind,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(fid,u['id'],original,stored,public_name,rel,preview_path,mime,size,kind,now_iso()))
     con.execute('INSERT INTO messages(id,user_id,content,msg_type,file_id,private,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',(mid,u['id'],content,kind,fid,is_private,now_iso(),now_iso()))
     con.commit(); row=con.execute('SELECT * FROM messages WHERE id=?',(mid,)).fetchone(); con.close()
@@ -1335,6 +1466,7 @@ async def upload(request: Request, file: UploadFile = File(...), preview: Option
 @app.patch('/api/messages/{mid}')
 async def edit_message(mid: str, request: Request):
     u=require_user(request); data=await request.json(); content=str(data.get('content',''))
+    if len(content) > MAX_CONTENT_LEN: raise HTTPException(400, f'消息内容过长（上限 {MAX_CONTENT_LEN} 字）')
     con=db(); row=con.execute('SELECT * FROM messages WHERE id=? AND deleted=0',(mid,)).fetchone()
     if not row: raise HTTPException(404)
     if row['user_id'] != u['id']: raise HTTPException(403)
@@ -1373,7 +1505,7 @@ async def restore_own_message(mid: str, request: Request):
 @app.post('/api/messages/{mid}/visibility')
 async def change_visibility(mid: str, request: Request):
     # 单条消息改变模式：group<->private。仅本人。private→public 前端强确认。
-    u=require_user(request); data=await request.json(); want_private=1 if data.get('private') else 0
+    u=require_user(request); data=await request.json(); want_private=1 if truthy(data.get('private')) else 0
     con=db(); row=con.execute('SELECT * FROM messages WHERE id=? AND deleted=0',(mid,)).fetchone()
     if not row: con.close(); raise HTTPException(404)
     if row['user_id'] != u['id']: con.close(); raise HTTPException(403)
@@ -1403,22 +1535,42 @@ def get_public_file_row(fid: str, viewer_uid: Optional[str]=None):
     )''',(fid, viewer_uid or '')).fetchone()
     con.close(); return f
 
+def _is_inside_data(p: Path) -> bool:
+    try:
+        p.resolve().relative_to(DATA_DIR.resolve())
+        return True
+    except Exception:
+        return False
+
+
 def safe_file_path(f):
     p=(DATA_DIR/f['path']).resolve()
-    if not str(p).startswith(str(DATA_DIR.resolve())) or not p.exists(): raise HTTPException(404)
+    if not _is_inside_data(p) or not p.exists(): raise HTTPException(404)
     return p
 
 def delete_data_relative_file(rel: Optional[str]) -> bool:
     if not rel: return False
     try:
         p=(DATA_DIR/rel).resolve()
-        if not str(p).startswith(str(DATA_DIR.resolve())): return False
+        if not _is_inside_data(p): return False
         if p.exists() and p.is_file():
             p.unlink()
             return True
     except Exception:
         return False
     return False
+
+
+# 直接内联返回用户上传内容时，禁止浏览器把它当同源脚本执行。
+_INLINE_UNSAFE_MIMES = {'text/html', 'application/xhtml+xml', 'image/svg+xml', 'application/xml',
+                        'text/xml', 'application/javascript', 'text/javascript'}
+
+
+def harden_inline(resp, mime: Optional[str]):
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    if (mime or '').split(';')[0].strip().lower() in _INLINE_UNSAFE_MIMES:
+        resp.headers['Content-Security-Policy'] = 'sandbox'
+    return resp
 
 
 def file_public_page_html(f: sqlite3.Row) -> str:
@@ -1459,7 +1611,7 @@ def public_file_raw(fid: str, request: Request):
     f=get_public_file_row(fid, viewer_uid_of(request))
     if not f: raise HTTPException(404)
     p=safe_file_path(f)
-    return FileResponse(p, media_type=f['mime'] or 'application/octet-stream')
+    return harden_inline(FileResponse(p, media_type=f['mime'] or 'application/octet-stream'), f['mime'])
 
 @app.get('/file/{fid}/download')
 def public_file_download(fid: str, request: Request):
@@ -1473,7 +1625,7 @@ def public_file_preview(fid: str, request: Request):
     f=get_public_file_row(fid, viewer_uid_of(request))
     if not f or not f['preview_path']: raise HTTPException(404)
     p=(DATA_DIR/f['preview_path']).resolve()
-    if not str(p).startswith(str(DATA_DIR.resolve())) or not p.exists(): raise HTTPException(404)
+    if not _is_inside_data(p) or not p.exists(): raise HTTPException(404)
     return FileResponse(p)
 
 @app.get('/api/file/{fid}/text')
@@ -1481,6 +1633,9 @@ def read_text_file(fid: str, request: Request):
     require_user_or_admin(request); u=get_current_user(request); admin=is_admin(request)
     f=get_file_row(fid)
     if not f: raise HTTPException(404)
+    if not admin and not (u and f['user_id'] == u['id']):
+        con=db(); vis=con.execute('SELECT 1 FROM messages WHERE file_id=? AND deleted=0 AND withdrawn=0 AND (private=0 OR user_id=?) LIMIT 1',(fid, u['id'] if u else '')).fetchone(); con.close()
+        if not vis: raise HTTPException(404)
     if file_kind(f['original_name'], f['mime']) != 'text': raise HTTPException(400, '不是可在线查看的文本文件')
     p=safe_file_path(f)
     raw=p.read_bytes()
@@ -1506,6 +1661,7 @@ async def update_text_file(fid: str, request: Request):
         raise HTTPException(403, '只能编辑自己上传的文本文件')
     content=str(data.get('content',''))
     b=content.encode('utf-8')
+    if len(b) > MAX_TEXT_FILE_BYTES: raise HTTPException(413, '文本文件超过 5MB 上限')
     p=safe_file_path(f); p.write_bytes(b)
     con=db(); con.execute('UPDATE files SET size=?, mime=?, created_at=created_at WHERE id=?',(len(b), f['mime'] or 'text/plain', fid)); con.commit(); con.close()
     return {'ok': True, 'size': len(b)}
@@ -1515,22 +1671,17 @@ def view_file(fid: str, request: Request):
     u=require_user(request); con=db(); f=con.execute('SELECT * FROM files WHERE id=? AND deleted=0 AND id IN (SELECT file_id FROM messages WHERE deleted=0 AND withdrawn=0 AND file_id IS NOT NULL AND (private=0 OR user_id=?))',(fid,u['id'])).fetchone(); con.close()
     if not f: raise HTTPException(404)
     p=(DATA_DIR/f['path']).resolve()
-    if not str(p).startswith(str(DATA_DIR.resolve())) or not p.exists(): raise HTTPException(404)
+    if not _is_inside_data(p) or not p.exists(): raise HTTPException(404)
     # inline media/file view: no filename attachment header, so img/video/audio can render in browser
-    return FileResponse(p, media_type=f['mime'] or 'application/octet-stream')
+    return harden_inline(FileResponse(p, media_type=f['mime'] or 'application/octet-stream'), f['mime'])
 
-
-@app.post('/api/messages/{mid}/delete')
-async def delete_own_message(mid: str, request: Request):
-    # 普通用户不提供删除，只允许撤回；删除仅限后台管理员。
-    raise HTTPException(403, '普通用户不能删除消息，只能撤回')
 
 @app.get('/api/file/{fid}/download')
 def download(fid: str, request: Request):
     u=require_user(request); con=db(); f=con.execute('SELECT * FROM files WHERE id=? AND deleted=0 AND id IN (SELECT file_id FROM messages WHERE deleted=0 AND withdrawn=0 AND file_id IS NOT NULL AND (private=0 OR user_id=?))',(fid,u['id'])).fetchone(); con.close()
     if not f: raise HTTPException(404)
     p=(DATA_DIR/f['path']).resolve()
-    if not str(p).startswith(str(DATA_DIR.resolve())) or not p.exists(): raise HTTPException(404)
+    if not _is_inside_data(p) or not p.exists(): raise HTTPException(404)
     return FileResponse(p, media_type=f['mime'] or 'application/octet-stream', filename=f['original_name'])
 
 @app.get('/api/file/{fid}/preview')
@@ -1538,7 +1689,7 @@ def preview(fid: str, request: Request):
     u=require_user(request); con=db(); f=con.execute('SELECT * FROM files WHERE id=? AND deleted=0 AND id IN (SELECT file_id FROM messages WHERE deleted=0 AND withdrawn=0 AND file_id IS NOT NULL AND (private=0 OR user_id=?))',(fid,u['id'])).fetchone(); con.close()
     if not f or not f['preview_path']: raise HTTPException(404)
     p=(DATA_DIR/f['preview_path']).resolve()
-    if not str(p).startswith(str(DATA_DIR.resolve())) or not p.exists(): raise HTTPException(404)
+    if not _is_inside_data(p) or not p.exists(): raise HTTPException(404)
     return FileResponse(p)
 
 @app.get('/api/files')
@@ -1549,23 +1700,30 @@ def list_files(request: Request, q: str='', kind: str='', scope: str='public'):
     else:
         msub='SELECT DISTINCT file_id FROM messages WHERE deleted=0 AND withdrawn=0 AND file_id IS NOT NULL AND private=0'; args=[]
     sql=f'''SELECT files.*, users.nickname FROM files LEFT JOIN users ON files.user_id=users.id WHERE files.deleted=0 AND files.id IN ({msub})'''
-    if q: sql += ' AND files.original_name LIKE ?'; args.append(f'%{q}%')
+    if q: sql += " AND files.original_name LIKE ? ESCAPE '\\'"; args.append(like_pattern(q))
     if kind=='mine':
         sql += ' AND files.user_id=?'; args.append(u['id'])
     elif kind: sql += ' AND files.kind=?'; args.append(kind)
     sql += ' ORDER BY files.created_at DESC LIMIT 1000'
     rows=con.execute(sql,args).fetchall()
+    # 一次取回当前页文件对应的最新消息 id，避免逐文件查询
+    msg_ids={}
+    if rows:
+        fids=[r['id'] for r in rows]
+        ph=','.join('?'*len(fids))
+        if scope=='private':
+            mrows=con.execute(f'SELECT file_id, id FROM messages WHERE deleted=0 AND withdrawn=0 AND private=1 AND user_id=? AND file_id IN ({ph}) ORDER BY created_at DESC', (u['id'], *fids)).fetchall()
+        else:
+            mrows=con.execute(f'SELECT file_id, id FROM messages WHERE deleted=0 AND withdrawn=0 AND private=0 AND file_id IN ({ph}) ORDER BY created_at DESC', fids).fetchall()
+        for mr in mrows:
+            if mr['file_id'] not in msg_ids: msg_ids[mr['file_id']]=mr['id']
+    con.close()
     out=[]
     for r in rows:
         d=file_public(r); d['uploader']=r['nickname']
         d['is_owner']=(r['user_id']==u['id'])
-        if scope=='private':
-            mr=con.execute('SELECT id FROM messages WHERE file_id=? AND deleted=0 AND withdrawn=0 AND private=1 AND user_id=? ORDER BY created_at DESC LIMIT 1',(r['id'],u['id'])).fetchone()
-        else:
-            mr=con.execute('SELECT id FROM messages WHERE file_id=? AND deleted=0 AND withdrawn=0 AND private=0 ORDER BY created_at DESC LIMIT 1',(r['id'],)).fetchone()
-        d['msg_id']=mr['id'] if mr else None
+        d['msg_id']=msg_ids.get(r['id'])
         out.append(d)
-    con.close()
     # 快捷分享目录：公开模式且无搜索/筛选时混入列表，按时间统一混排
     if scope == 'public' and not q and not kind:
         out = scan_quick_drop() + out
@@ -1626,7 +1784,7 @@ def _quickdrop_path(name_hash: str) -> Optional[Path]:
             if not p.is_file(): continue
             if hashlib.md5(p.name.encode()).hexdigest() == name_hash:
                 resolved = p.resolve()
-                if not str(resolved).startswith(str(QUICK_DROP_DIR.resolve())):
+                if not _is_inside_data(resolved):
                     return None
                 return resolved
     except Exception:
@@ -1648,27 +1806,43 @@ def quickdrop_view(name_hash: str, request: Request):
     p = _quickdrop_path(name_hash)
     if not p: raise HTTPException(404)
     mime = mimetypes.guess_type(p.name)[0] or 'application/octet-stream'
-    return FileResponse(p, media_type=mime)
+    return harden_inline(FileResponse(p, media_type=mime), mime)
+
+
+def _ws_auth_uid(ws: WebSocket) -> Optional[str]:
+    # 校验：签名有效、access_version 一致、用户仍然存在。失败返回 None。
+    data = None
+    try:
+        data = read_cookie(ws, 'lanchat_auth')
+    except Exception:
+        data = None
+    if not data:
+        # 某些浏览器（如 X浏览器）WebSocket 不带 cookie，从 query 参数取 token
+        try:
+            token = ws.query_params.get('token', '')
+            if token:
+                d = serializer.loads(token)
+                if isinstance(d, dict): data = d
+        except Exception:
+            data = None
+    if not data or data.get('v') != get_setting('access_version', '1'):
+        return None
+    uid = data.get('uid')
+    if not uid: return None
+    con = db()
+    try:
+        return uid if con.execute('SELECT 1 FROM users WHERE id=?', (uid,)).fetchone() else None
+    finally:
+        con.close()
 
 
 @app.websocket('/ws')
 async def websocket(ws: WebSocket):
-    # WebSocket cookie auth, best-effort：解出 uid 用于私人消息定向推送；解不出的连接收不到任何私人消息。
-    uid = None
-    try:
-        data = read_cookie(ws, 'lanchat_auth')
-        if data: uid = data.get('uid')
-    except Exception:
-        uid = None
-    # fallback: 某些浏览器（如 X浏览器）WebSocket 不带 cookie，尝试从 query 参数取 token
+    uid = _ws_auth_uid(ws)
     if not uid:
-        try:
-            token = ws.query_params.get('token', '')
-            if token:
-                data = serializer.loads(token)
-                if isinstance(data, dict): uid = data.get('uid')
-        except Exception:
-            pass
+        try: await ws.close(code=4401)
+        except Exception: pass
+        return
     await hub.connect(ws, uid)
     last_beat = time.time()
     try:
@@ -1696,11 +1870,15 @@ async def websocket(ws: WebSocket):
                 payload['from'] = uid
                 await hub.send_to_user(payload, d['to'])
     except WebSocketDisconnect:
+        pass
+    finally:
         hub.disconnect(ws)
 
 # Admin
 @app.post('/api/admin/login')
 async def admin_login(request: Request):
+    if not _rate_ok('admin_login:ip:' + (client_ip(request) or '?'), 10, 60):
+        raise HTTPException(429, '尝试太频繁，请稍后再试')
     data=await request.json()
     if not verify_password(str(data.get('password','')), get_setting('admin_password_hash')): raise HTTPException(403,'密码不对')
     resp=JSONResponse({'ok':True}); resp.set_cookie('lanchat_admin', make_cookie({'admin':True,'v':get_setting('admin_version','1')}), max_age=10*365*24*3600, httponly=True, samesite='lax'); return resp
@@ -1730,8 +1908,9 @@ def admin_users(request: Request, page: int = 1, per_page: int = 20, q: str = ''
     where_clauses = ['1=1']
     args = []
     if q:
-        where_clauses.append('(u.nickname LIKE ? OR u.last_ip LIKE ?)')
-        args.extend([f'%{q}%', f'%{q}%'])
+        where_clauses.append("(u.nickname LIKE ? ESCAPE '\\' OR u.last_ip LIKE ? ESCAPE '\\')")
+        where_clauses_args = like_pattern(q)
+        args.extend([where_clauses_args, where_clauses_args])
     
     now_dt = datetime.now(timezone.utc)
     if active_filter == '7d':
@@ -1808,7 +1987,14 @@ async def admin_update_user(uid: str, request: Request):
     rerr=nickname_rule_error(new_nick)
     if rerr: con.close(); raise HTTPException(400, rerr)
     if nickname_taken(con, new_nick, exclude_uid=uid): con.close(); raise HTTPException(409, '昵称已被占用，换一个')
-    con.execute('UPDATE users SET nickname=?, avatar_type=?, avatar_value=?, updated_at=? WHERE id=?',(new_nick,data.get('avatar_type',row['avatar_type']),data.get('avatar_value',row['avatar_value']),now_iso(),uid)); con.commit(); con.close(); return {'ok':True}
+    atype = data.get('avatar_type', row['avatar_type']); avalue = data.get('avatar_value', row['avatar_value'])
+    if atype not in ('preset', 'upload'): atype = 'preset'
+    if atype == 'preset' and avalue not in PRESET_AVATARS: avalue = PRESET_AVATARS[0]
+    if atype == 'upload':
+        avalue = safe_name(str(avalue))
+        if not (AVATARS_DIR / avalue).is_file():
+            con.close(); raise HTTPException(400, '头像文件不存在')
+    con.execute('UPDATE users SET nickname=?, avatar_type=?, avatar_value=?, updated_at=? WHERE id=?',(new_nick,atype,avalue,now_iso(),uid)); con.commit(); con.close(); return {'ok':True}
 
 
 @app.delete('/api/admin/users/{uid}')
@@ -1867,8 +2053,8 @@ def admin_messages(request: Request, q: str='', type: str='', include_deleted: i
     sql='SELECT m.* FROM messages m LEFT JOIN files f ON m.file_id=f.id WHERE 1=1'; args=[]
     if not include_deleted: sql += ' AND m.deleted=0'
     if q:
-        sql += ' AND (m.content LIKE ? OR f.original_name LIKE ? OR f.public_name LIKE ?)'
-        args += [f'%{q}%']*3
+        sql += " AND (m.content LIKE ? ESCAPE '\\' OR f.original_name LIKE ? ESCAPE '\\' OR f.public_name LIKE ? ESCAPE '\\')"
+        args += [like_pattern(q)]*3
     if type == 'withdrawn':
         sql += ' AND m.withdrawn=1'
     elif type == 'private':
@@ -1883,7 +2069,7 @@ def admin_messages(request: Request, q: str='', type: str='', include_deleted: i
     page=max(1,page); per_page=max(1,min(per_page,200)); offset=(page-1)*per_page
     sql+=' ORDER BY m.created_at DESC LIMIT ? OFFSET ?'; args.extend([per_page,offset])
     rows=con.execute(sql,args).fetchall(); con.close()
-    return {'messages':[message_public(r) for r in rows], 'total': total, 'page': page, 'per_page': per_page}
+    return {'messages': messages_public(rows), 'total': total, 'page': page, 'per_page': per_page}
 
 
 @app.post('/api/admin/messages/batch')
@@ -1897,14 +2083,17 @@ async def admin_batch_messages(request: Request):
     if action == 'withdraw': sets='withdrawn=1, updated_at=?'; args=[now_iso(), *ids]
     elif action == 'restore': sets='withdrawn=0, deleted=0, updated_at=?'; args=[now_iso(), *ids]
     else: sets='deleted=1, updated_at=?'; args=[now_iso(), *ids]
-    con=db(); con.execute(f'UPDATE messages SET {sets} WHERE id IN ({placeholders})', args)
+    con=db(); cur=con.execute(f'UPDATE messages SET {sets} WHERE id IN ({placeholders})', args); updated=cur.rowcount
     if action == 'restore':
         # 恢复消息时连带恢复其引用的软删除文件
         con.execute(f'UPDATE files SET deleted=0 WHERE id IN (SELECT file_id FROM messages WHERE id IN ({placeholders}) AND file_id IS NOT NULL)', ids)
+    elif action == 'delete':
+        # 删除消息时连带软删除其引用的文件，与单条删除行为一致
+        con.execute(f'UPDATE files SET deleted=1 WHERE id IN (SELECT file_id FROM messages WHERE id IN ({placeholders}) AND file_id IS NOT NULL)', ids)
     con.commit(); rows=con.execute(f'SELECT * FROM messages WHERE id IN ({placeholders})', ids).fetchall(); con.close()
-    for row in rows:
-        await broadcast_msg(message_public(row),'update')
-    return {'ok': True, 'count': len(ids)}
+    for msg in messages_public(rows):
+        await broadcast_msg(msg,'update')
+    return {'ok': True, 'count': updated if updated and updated > 0 else 0}
 
 
 @app.get('/api/messages/pinned')
@@ -1912,21 +2101,25 @@ def get_pinned_messages(request: Request):
     u = require_user(request); con = db()
     rows = con.execute('SELECT * FROM messages WHERE pinned=1 AND deleted=0 AND withdrawn=0 AND private=0 ORDER BY updated_at DESC LIMIT 10').fetchall()
     con.close()
-    return {'pinned': [message_public(r) for r in rows]}
+    return {'pinned': messages_public(rows)}
 
 @app.patch('/api/admin/messages/{mid}/pin')
 async def admin_pin_message(mid: str, request: Request):
     require_admin(request); data = await request.json()
-    want_pin = 1 if data.get('pinned') else 0
+    want_pin = 1 if truthy(data.get('pinned')) else 0
     con = db()
+    row = con.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
+    if not row:
+        con.close(); raise HTTPException(404)
     if want_pin:
-        current_pins = con.execute('SELECT COUNT(*) FROM messages WHERE pinned=1 AND deleted=0').fetchone()[0]
-        if current_pins >= 10:
+        if row['deleted'] or row['withdrawn'] or row['private']:
+            con.close(); raise HTTPException(400, '只能置顶未删除、未撤回的群聊消息')
+        current_pins = con.execute('SELECT COUNT(*) FROM messages WHERE pinned=1 AND deleted=0 AND withdrawn=0 AND private=0').fetchone()[0]
+        if not row['pinned'] and current_pins >= 10:
             con.close()
             raise HTTPException(400, '最多只能同时置顶 10 条消息，请先取消其他置顶')
     con.execute('UPDATE messages SET pinned=?, updated_at=? WHERE id=?', (want_pin, now_iso(), mid))
     con.commit(); row = con.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone(); con.close()
-    if not row: raise HTTPException(404)
     msg = message_public(row)
     await broadcast_msg(msg, 'update')
     return {'ok': True, 'message': msg}
@@ -1935,15 +2128,19 @@ async def admin_pin_message(mid: str, request: Request):
 def admin_cleanup_tmp(request: Request):
     require_admin(request)
     deleted_dirs = 0; freed_bytes = 0
+    cutoff = time.time() - 24*3600  # 只清超过 24 小时的过期分片，进行中的上传会话保留
     try:
         for p in TMP_UPLOADS_DIR.iterdir():
-            if p.is_dir():
-                for root, dirs, files in os.walk(p):
-                    for f in files:
-                        try: freed_bytes += (Path(root)/f).stat().st_size
-                        except Exception: pass
-                shutil.rmtree(p, ignore_errors=True)
-                deleted_dirs += 1
+            try:
+                if not p.is_dir() or p.stat().st_mtime >= cutoff: continue
+            except Exception:
+                continue
+            for root, dirs, files in os.walk(p):
+                for f in files:
+                    try: freed_bytes += (Path(root)/f).stat().st_size
+                    except Exception: pass
+            shutil.rmtree(p, ignore_errors=True)
+            deleted_dirs += 1
     except Exception: pass
     return {'ok': True, 'count': deleted_dirs, 'freed_bytes': freed_bytes}
 
@@ -1951,7 +2148,13 @@ def admin_cleanup_tmp(request: Request):
 async def admin_update_message(mid: str, request: Request):
     require_admin(request); data=await request.json(); fields=[]; args=[]
     for k in ['content','withdrawn','deleted']:
-        if k in data: fields.append(f'{k}=?'); args.append(data[k])
+        if k in data:
+            if k == 'content':
+                v = str(data[k] or '')
+                if len(v) > MAX_CONTENT_LEN: raise HTTPException(400, f'消息内容过长（上限 {MAX_CONTENT_LEN} 字）')
+            else:
+                v = 1 if truthy(data[k]) else 0
+            fields.append(f'{k}=?'); args.append(v)
     if not fields: return {'ok':True}
     fields.append('edited=1'); fields.append('updated_at=?'); args.append(now_iso()); args.append(mid)
     con=db(); con.execute(f"UPDATE messages SET {', '.join(fields)} WHERE id=?", args)
@@ -1968,7 +2171,7 @@ async def admin_update_message(mid: str, request: Request):
 @app.get('/api/admin/files')
 def admin_files(request: Request, q: str='', kind: str='', sort: str='', page: int = 1, per_page: int = 30):
     require_admin(request); con=db(); sql='SELECT files.*, users.nickname FROM files LEFT JOIN users ON files.user_id=users.id WHERE files.deleted=0'; args=[]
-    if q: sql += ' AND files.original_name LIKE ?'; args.append(f'%{q}%')
+    if q: sql += " AND files.original_name LIKE ? ESCAPE '\\'"; args.append(like_pattern(q))
     if kind: sql += ' AND files.kind=?'; args.append(kind)
     total=con.execute(f'SELECT COUNT(*) FROM ({sql})',args).fetchone()[0]
     page=max(1,page); per_page=max(1,min(per_page,200)); offset=(page-1)*per_page
@@ -1993,7 +2196,7 @@ def admin_file_raw(fid: str, request: Request):
     require_admin(request); f=admin_file_row(fid)
     if not f: raise HTTPException(404)
     p=safe_file_path(f)
-    return FileResponse(p, media_type=f['mime'] or 'application/octet-stream')
+    return harden_inline(FileResponse(p, media_type=f['mime'] or 'application/octet-stream'), f['mime'])
 
 @app.get('/api/admin/file/{fid}/download')
 def admin_file_download(fid: str, request: Request):
@@ -2007,7 +2210,7 @@ def admin_file_preview(fid: str, request: Request):
     require_admin(request); f=admin_file_row(fid)
     if not f or not f['preview_path']: raise HTTPException(404)
     p=(DATA_DIR/f['preview_path']).resolve()
-    if not str(p).startswith(str(DATA_DIR.resolve())) or not p.exists(): raise HTTPException(404)
+    if not _is_inside_data(p) or not p.exists(): raise HTTPException(404)
     return FileResponse(p)
 
 @app.patch('/api/admin/files/{fid}/kind')
@@ -2079,7 +2282,7 @@ def public_direct_file(public_name: str, request: Request):
     if not f: raise HTTPException(404)
     p=safe_file_path(f)
     media_type=f['mime'] or mimetypes.guess_type(f['original_name'])[0] or 'application/octet-stream'
-    resp=FileResponse(p, media_type=media_type)
+    resp=harden_inline(FileResponse(p, media_type=media_type), media_type)
     resp.headers['Access-Control-Allow-Origin']='*'
     resp.headers['Cross-Origin-Resource-Policy']='cross-origin'
     return resp

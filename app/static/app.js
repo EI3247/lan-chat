@@ -1,7 +1,4 @@
-const FI_EXT={apk:'apk',apks:'apk',apkm:'apk',xapk:'apk',aab:'apk',ipa:'apk',exe:'exe',com:'exe',bat:'exe',cmd:'exe',msi:'pkg',deb:'pkg',rpm:'pkg',pkg:'pkg',dmg:'pkg',apkpure:'apk',zip:'zip',rar:'zip','7z':'zip',tar:'zip',gz:'zip',tgz:'zip',bz2:'zip',xz:'zip',zst:'zip',jar:'zip',war:'zip',pdf:'pdf',doc:'doc',docx:'doc',rtf:'doc',odt:'doc',wps:'doc',xls:'xls',xlsx:'xls',csv:'xls',ods:'xls',et:'xls',ppt:'ppt',pptx:'ppt',odp:'ppt',dps:'ppt',txt:'txt',md:'txt',log:'txt',ini:'txt',conf:'txt',cfg:'txt',nfo:'txt',srt:'txt',ass:'txt',vtt:'txt',text:'txt',py:'code',js:'code',mjs:'code',ts:'code',jsx:'code',tsx:'code',java:'code',c:'code',cc:'code',cpp:'code',h:'code',hpp:'code',cs:'code',go:'code',rs:'code',php:'code',rb:'code',lua:'code',json:'code',xml:'code',html:'code',htm:'code',css:'code',scss:'code',vue:'code',sh:'code',bash:'code',zsh:'code',ps1:'code',toml:'code',yml:'code',yaml:'code',patch:'code',diff:'code',png:'img',jpg:'img',jpeg:'img',gif:'img',webp:'img',bmp:'img',avif:'img',svg:'img',heic:'img',heif:'img',ico:'img',mp4:'vid',mkv:'vid',avi:'vid',mov:'vid',webm:'vid',flv:'vid',wmv:'vid',m4v:'vid',rmvb:'vid',mpg:'vid',mpeg:'vid','3gp':'vid',mp3:'aud',wav:'aud',flac:'aud',aac:'aud',ogg:'aud',m4a:'aud',wma:'aud',opus:'aud',ape:'aud',ttf:'font',otf:'font',woff:'font',woff2:'font',eot:'font',db:'db',sqlite:'db',sqlite3:'db',sql:'db',mdb:'db',accdb:'db',iso:'iso',img:'iso',cue:'iso',nrg:'iso',vcd:'iso',key:'key',pem:'key',crt:'key',cer:'key',pfx:'key',p12:'key',pub:'key',ppk:'key'};
-function fiIcon(name,kind){var m=String(name||'').toLowerCase().match(/\.([a-z0-9]{1,8})$/);var k=m?FI_EXT[m[1]]:'';return '/static/icons/'+(k||(kind==='image'?'img':kind==='video'?'vid':kind==='audio'?'aud':kind==='text'?'txt':'file'))+'.svg'}
-function fiImg(name,kind,cls){return '<img class="fi-svg'+(cls?' '+cls:'')+'" src="'+fiIcon(name,kind)+'" alt="" loading="lazy" draggable="false">'}
-let me=null, selectedAvatar=null, editingId=null, attachQueue=[], currentUpload=null, failedBatch=null, uploadQueueLabel=''; let pendingAvatarBlob=null, pendingAvatarUrl=null; const expandedMessages=new Set(); const messageStore=new Map(); const fileStore=new Map();
+let me=null, selectedAvatar=null, editingId=null, attachQueue=[], currentUpload=null, failedBatch=null, uploadQueueLabel=''; let pendingAvatarBlob=null, pendingAvatarUrl=null; const expandedMessages=new Set(); const messageStore=new Map();
 let chatMode=(localStorage.getItem('lanchat_mode')==='private')?'private':'public';
 function isPrivateMode(){return chatMode==='private'}
 function msgInCurrentView(m){ if(!m) return false; if(chatMode==='private') return !!m.private && me && m.user_id===me.id; return !m.private; }
@@ -53,21 +50,19 @@ async function setChatMode(mode, opts={}){ const next=mode==='private'?'private'
     }catch(e){}
   }
   if(seq!==modeSwitchSeq) return;
-  chatMode=next; localStorage.setItem('lanchat_mode',chatMode); updateModeUI(); restoreDraft();
+  chatMode=next; localStorage.setItem('lanchat_mode',chatMode); try{ _pinnedReqAt=0; }catch(e){} updateModeUI(); restoreDraft();
   try{
     if(_mem){ modeKeepActive=true; await loadMessages({prefetched: pre, keepView: true, restoreMem: _mem, skipAroundFetch: true}); }
     else{ modeKeepActive=false; await loadMessages({prefetched: pre, forceScroll: true}); }
   }finally{ setTimeout(()=>{ modeKeepActive=false; },1200); }
 }
-const $=s=>document.querySelector(s); const messagesEl=$('#messages');
+const messagesEl=$('#messages');
 let autoScrollGeneration=0,lastMessageScrollIntentAt=0;
 function noteMessageScrollIntent(){lastMessageScrollIntentAt=Date.now();autoScrollGeneration++}
 ['wheel','touchmove'].forEach(ev=>messagesEl.addEventListener(ev,noteMessageScrollIntent,{passive:true}));
 messagesEl.addEventListener('pointerdown',e=>{if(e.pointerType==='touch')noteMessageScrollIntent()},{passive:true});
-function toast(t){const e=$('#toast'); e.textContent=t; e.classList.remove('hidden'); setTimeout(()=>e.classList.add('hidden'),1800)}
 async function api(url,opt={}){const r=await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt}); if(r.status===401){showLogin(); throw new Error('auth')}; if(!r.ok){let t=await r.text(); throw new Error(t)} return r.json()}
-function errText(e){let m=e&&e.message?e.message:''; try{const j=JSON.parse(m); if(j&&j.detail) return j.detail}catch{} return m}
-function showLogin(){ $('#login').classList.remove('hidden'); $('#app').classList.add('hidden') }
+function showLogin(){ $('#login').classList.remove('hidden'); $('#app').classList.add('hidden'); me=null; try{ if(_ws){ const w=_ws; _ws=null; w.onclose=null; w.close(); } }catch(e){} }
 
 
 function showApp(){ $('#login').classList.add('hidden'); $('#app').classList.remove('hidden'); }
@@ -77,17 +72,8 @@ function clearDraft(){try{localStorage.removeItem(draftKey())}catch{}}
 function restoreDraft(){try{const v=localStorage.getItem(draftKey())||'';const el=$('#messageInput');el.value=v;autoGrowComposer();if(v){el.focus();el.setSelectionRange(v.length,v.length)}}catch{}}
 const _origShowApp=showApp;showApp=function(){_origShowApp();restoreDraft()};
 
-let modalScrollY=0;
-function setModalLock(){ const open=!!document.querySelector('dialog[open]'); if(open){ if(!document.body.classList.contains('modal-open')) modalScrollY=window.scrollY||document.documentElement.scrollTop||0; document.documentElement.classList.add('modal-open'); document.body.classList.add('modal-open'); document.body.style.top=`-${modalScrollY}px`; } else { document.documentElement.classList.remove('modal-open'); document.body.classList.remove('modal-open'); document.body.style.top=''; if(modalScrollY) window.scrollTo(0,modalScrollY); modalScrollY=0; } }
-function showDialog(d){ if(!d) return; try{ if(d.open) d.close(); d.showModal(); }catch(e){ d.setAttribute('open',''); d.style.display='flex'; } setModalLock(); bindStableEditorScroll(d) }
-function closeDialog(d){ if(!d) return; try{ d.close(); }catch(e){ d.removeAttribute('open'); d.style.display='none'; } setModalLock() }
-function bindStableEditorScroll(root=document){ root.querySelectorAll?.('#textFileContent').forEach(el=>{ if(el.dataset.stableScrollBound)return; el.dataset.stableScrollBound='1'; let lastX=0,lastY=0; el.addEventListener('touchstart',e=>{lastX=e.touches[0].clientX;lastY=e.touches[0].clientY},{passive:true}); el.addEventListener('touchmove',e=>{ const t=e.touches[0], x=t.clientX, y=t.clientY, dx=x-lastX, dy=y-lastY; lastX=x; lastY=y; const horizontal=Math.abs(dx)>Math.abs(dy); const atLeft=el.scrollLeft<=0, atRight=el.scrollLeft+el.clientWidth>=el.scrollWidth-1; const atTop=el.scrollTop<=0, atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-1; if(horizontal){ if((atLeft&&dx>0)||(atRight&&dx<0)) e.preventDefault(); e.stopPropagation(); return; } if((atTop&&dy>0)||(atBottom&&dy<0)) e.preventDefault(); e.stopPropagation(); },{passive:false}); el.addEventListener('wheel',e=>{ const horizontal=Math.abs(e.deltaX)>Math.abs(e.deltaY); const atLeft=el.scrollLeft<=0, atRight=el.scrollLeft+el.clientWidth>=el.scrollWidth-1; const atTop=el.scrollTop<=0, atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-1; if(horizontal){ if((atLeft&&e.deltaX<0)||(atRight&&e.deltaX>0)) e.preventDefault(); e.stopPropagation(); return; } if((atTop&&e.deltaY<0)||(atBottom&&e.deltaY>0)) e.preventDefault(); e.stopPropagation(); },{passive:false}); }); }
 
 function avatar(u){ if(!u) return '<span class="avatar">?</span>'; if(u.avatar_type==='upload'&&u.avatar_url) return `<span class="avatar"><img src="${u.avatar_url}"></span>`; return `<span class="avatar">${escapeHtml(u.avatar_value||'🙂')}</span>` }
-function escapeHtml(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-function pad2(n){return n<10?"0"+n:""+n}
-function fmt(ts){try{let d=new Date(ts);if(isNaN(d.getTime()))return ts;return d.getFullYear()+"/"+(d.getMonth()+1)+"/"+d.getDate()+" "+pad2(d.getHours())+":"+pad2(d.getMinutes());}catch(e){return ts}}
-function size(n){if(n==null)return''; const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<u.length-1){n/=1024;i++} return `${n.toFixed(i?1:0)} ${u[i]}`}
 function linkify(text){
   const parts=[]; const re=/(https?:\/\/[^\s<]+|www\.[^\s<]+)/ig; let last=0,m;
   while((m=re.exec(text))){ parts.push(escapeHtml(text.slice(last,m.index))); let url=m[0]; let href=url.startsWith('www.')?'https://'+url:url; parts.push(`<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`); last=m.index+url.length }
@@ -532,37 +518,6 @@ async function openUserInfo(uid){
 }
 
 function openCopyPanel(txt){ const ta=$('#copyTextArea'); ta.value=String(txt||''); showDialog($('#copyDialog')); setTimeout(()=>{ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length)},0) }
-function setTextFileMode(mode){
-  const dlg=$('#textFileDialog'), ta=$('#textFileContent'), wrap=$('#textFileCodeViewer'); if(!dlg||!ta)return;
-  const edit=mode==='edit'; dlg.dataset.mode=edit?'edit':'view'; ta.readOnly=!edit;
-  if(wrap) wrap.style.display = edit ? 'none' : 'block';
-  ta.style.display = edit ? 'block' : 'none';
-  $('#textFileTitle')?.classList.toggle('editing-title',edit);
-  document.querySelectorAll('[data-text-view]').forEach(x=>{if(x.id==='editTextFile'&&dlg.dataset.isOwner==='0'){x.classList.add('hidden')}else{x.classList.toggle('hidden',edit)}});
-  document.querySelectorAll('[data-text-edit]').forEach(x=>x.classList.toggle('hidden',!edit));
-}
-async function openTextFile(fid){
-  try{
-    const d=await api(`/api/file/${fid}/text`); const dlg=$('#textFileDialog'), ta=$('#textFileContent'), code=$('#textFileCode'), wrap=$('#textFileCodeViewer');
-    dlg.dataset.fid=fid; dlg.dataset.isOwner=d.is_owner?'1':'0'; dlg.dataset.original=d.content; dlg.dataset.fileName=d.name;
-    $('#textFileTitle').textContent=d.name; $('#textFileMeta').textContent=`${size(d.size)} · ${d.encoding}`;
-    ta.value=d.content;
-    const ext = (d.name||'').split('.').pop().toLowerCase();
-    if(code) code.innerHTML = highlightCodeSyntax(d.content, ext);
-    setTextFileMode('view');
-    showDialog(dlg);
-  }catch(e){toast('文本文件打开失败')}
-}
-function fileKindIcon(kind,name){return fiImg(name,kind)}
-function fileInfoMarkup(f, rows, openUrl, downUrl, escFn=escapeHtml){
-  const kv=rows.map(([k,v])=>`<div class="info-row"><span>${escFn(k)}</span><code>${escFn(v||'')}</code></div>`).join('');
-  return `<form method="dialog" class="dialog-card wide file-info-card" onsubmit="event.preventDefault()">
-    <div class="file-info-head"><div class="file-info-badge">${fileKindIcon(f.kind,f.name)}</div><div class="file-info-title"><h2>${escFn(f.name||'文件详情')}</h2><p>${escFn(f.kind||'file')} · ${size(f.size||0)} · ${escFn(f.uploader||'未知用户')}</p></div></div>
-    <div class="file-info-scroll"><div class="file-info-grid">${kv}</div></div>
-    <div class="dialog-actions"><button value="cancel" class="ghost">关闭</button><a class="ghost" href="${openUrl}" target="_blank" rel="noopener">打开</a><a class="primary" href="${downUrl}" download>下载</a></div>
-  </form>`;
-}
-function bindContainedScroll(el){ if(!el||el.dataset.containedScrollBound)return; el.dataset.containedScrollBound='1'; let lastY=0; el.addEventListener('touchstart',e=>{lastY=e.touches[0].clientY},{passive:true}); el.addEventListener('touchmove',e=>{const y=e.touches[0].clientY,dy=y-lastY;lastY=y;const atTop=el.scrollTop<=0,atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-1;if((atTop&&dy>0)||(atBottom&&dy<0))e.preventDefault();e.stopPropagation()},{passive:false}); el.addEventListener('wheel',e=>{const atTop=el.scrollTop<=0,atBottom=el.scrollTop+el.clientHeight>=el.scrollHeight-1;if((atTop&&e.deltaY<0)||(atBottom&&e.deltaY>0))e.preventDefault();e.stopPropagation()},{passive:false}); }
 async function openFileInfo(fid){
   const f=fileStore.get(fid); if(!f){toast('文件信息读取失败'); return}
   const rows=[['文件名',f.name],['类型',f.kind],['大小',size(f.size||0)],['MIME',f.mime||'未知'],['上传时间',f.created_at?fmt(f.created_at):'未知'],['上传者',f.uploader||'未知用户'],['文件ID',f.id],['public_name',f.public_name||''],['外链/打开',location.origin+(f.public_view_url||f.public_url||f.page_url||'')],['下载地址',location.origin+(f.public_download_url||f.url||'')]];
@@ -570,7 +525,7 @@ async function openFileInfo(fid){
   let old=document.querySelector('#fileInfoDialog'); old?.remove();
   const dlg=document.createElement('dialog'); dlg.id='fileInfoDialog'; dlg.className='dialog file-info-dialog';
   const openUrl=f.public_view_url||f.public_url||f.page_url||f.view_url||f.url, downUrl=f.public_download_url||f.url;
-  dlg.innerHTML=fileInfoMarkup(f, rows, openUrl, downUrl, escapeHtml);
+  dlg.innerHTML=fileInfoMarkup(f, rows, openUrl, downUrl);
   document.body.appendChild(dlg); dlg.querySelector('[value="cancel"]').onclick=e=>{e.preventDefault();closeDialog(dlg)}; dlg.addEventListener('close',()=>{setModalLock();dlg.remove()}); bindContainedScroll(dlg.querySelector('.file-info-scroll')); showDialog(dlg);
 }
 
@@ -902,258 +857,12 @@ $('#saveProfile').onclick=async e=>{e.preventDefault();
   const _nn=($('#nicknameInput').value||'').trim(); if(_nn.length>12){const _ee=$('#nicknameError'); if(_ee){_ee.textContent='昵称最多 12 个字'; _ee.hidden=false;} else toast('昵称最多 12 个字'); return} const body={nickname:$('#nicknameInput').value}; if(selectedAvatar){body.avatar_type='preset'; body.avatar_value=selectedAvatar}
   const errEl=$('#nicknameError'); if(errEl){errEl.hidden=true; errEl.textContent='';}
   try{ const d=await api('/api/profile',{method:'POST',body:JSON.stringify(body)}); me=d.user; selectedAvatar=null; closeDialog($('#profileDialog')); await loadMessages({forceScroll:false}); }catch(err){ const msg=errText(err)||'保存失败'; if(errEl){errEl.textContent=msg; errEl.hidden=false; const ni=$('#nicknameInput'); ni&&ni.focus(); errEl.scrollIntoView({block:'nearest'});} else toast(msg); }}
-function selectElementText(el){ if(!el) return; const range=document.createRange(); range.selectNodeContents(el); const sel=window.getSelection(); sel.removeAllRanges(); sel.addRange(range) }
 function copyTextSync(txt){ txt=String(txt||''); const ta=document.createElement('textarea'); ta.value=txt; ta.setAttribute('readonly',''); ta.style.position='fixed'; ta.style.left='-9999px'; ta.style.top='0'; ta.style.fontSize='16px'; document.body.appendChild(ta); ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length); let ok=false; try{ok=document.execCommand('copy')}catch(e){} ta.remove(); return ok }
 async function copyText(txt){ if(copyTextSync(txt)) return; txt=String(txt||''); if(navigator.clipboard){ await navigator.clipboard.writeText(txt); return } throw new Error('copy failed') }
-function highlightAndScrollTo(el){
-  if(!el) return;
-  const target = el.closest('.media-card, .file-item, .file-card, .bubble, .message, .admin-file-item, .admin-msg-item, tr') || el;
-  requestAnimationFrame(()=>{
-    target.scrollIntoView({behavior:'smooth',block:'center'});
-    target.classList.remove('item-highlight-pulse');
-    void target.offsetWidth;
-    target.classList.add('item-highlight-pulse');
-    setTimeout(()=>target.classList.remove('item-highlight-pulse'),1800);
-  });
-}
 function expandChatVideo(btn){ try{ const src=btn.dataset.videoOpen; const poster=btn.dataset.poster||''; if(!src) return; const esc=s=>String(s??'').replace(/"/g,'&quot;'); const tmp=document.createElement('template'); tmp.innerHTML=`<video class="chat-inline-video" src="${esc(src)}"${poster?` poster="${esc(poster)}"`:''} controls autoplay playsinline webkit-playsinline preload="metadata"></video><button class="media-loop-btn" type="button" data-loop-btn title="循环播放">循环</button><button class="media-rate-btn" type="button" data-rate-btn title="切换倍速">1.0x</button>`; const parent=btn.parentElement; btn.replaceWith(tmp.content); try{ const v=parent?.querySelector('video.chat-inline-video'); if(v){ const pr=v.play?.(); if(pr&&pr.catch) pr.catch(()=>{}); } }catch(e){} }catch(e){} }
-function openVideoBox(src,poster=''){
-  let old=document.querySelector('.video-lightbox'); old?.remove();
-  document.documentElement.classList.add('lightbox-open'); document.body.classList.add('lightbox-open');
-  const box=document.createElement('div'); box.className='lightbox video-lightbox';
-  box.innerHTML=`<button class="lightbox-close" type="button">×</button><video src="${src}" ${poster?`poster="${poster}"`:''} controls autoplay preload="metadata" playsinline></video><button class="media-loop-btn lightbox-loop-btn" type="button" data-loop-btn title="循环播放">循环</button>`;
-  const close=()=>{box.remove(); document.documentElement.classList.remove('lightbox-open'); document.body.classList.remove('lightbox-open')};
-  box.onclick=e=>{if(e.target===box||e.target.closest('.lightbox-close')) close()};
-  document.addEventListener('keydown',function esc(e){if(e.key==='Escape'){close();document.removeEventListener('keydown',esc)}});
-  document.body.appendChild(box);
-}
-function openLightboxFromImg(imgEl, container){
-  const sel = imgEl.hasAttribute('data-img-open') ? '[data-img-open]' : 'img.zoomable';
-  const imgs=[...(container||document).querySelectorAll(sel)];
-  const list=imgs.map(im=>im.dataset.imgOpen||im.dataset.full||im.src);
-  let idx=imgs.indexOf(imgEl); if(idx<0) idx=0;
-  openLightbox(list[idx]||imgEl.dataset.imgOpen||imgEl.dataset.full||imgEl.src, document.body, false, list, idx, imgs);
-}
-function openLightbox(src, mount=document.body, round=false, gallery=null, gIndex=0, imgEls=null){
-  let old=document.querySelector('.lightbox'); if(old){old.remove();}
-  document.documentElement.classList.add('lightbox-open'); document.body.classList.add('lightbox-open');
-  
-  let zoom=1, x=0, y=0, pointers=new Map(), dragStart=null, pinchStart=null, tapStart=null, clickTimer=null;
-  let isSwiping=false, isTransitioning=false;
-  const gList=Array.isArray(gallery)&&gallery.length?gallery:[src]; let gPos=Math.max(0,Math.min(gIndex,gList.length-1));
-  const gEls=Array.isArray(imgEls)&&imgEls.length===gList.length?imgEls:null;
-  const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
-
-  let box=document.createElement('div'); box.className='lightbox'+(round?' lightbox-round':'');
-  const counter=gList.length>1?`<span class="lightbox-counter-inline"><span>${gPos+1}</span>/${gList.length}</span>`:'';
-  const navBtns=gList.length>1?`<button class="lightbox-nav prev" data-gprev aria-label="上一张">‹</button><button class="lightbox-nav next" data-gnext aria-label="下一张">›</button>`:'';
-  const locateBtn=`<button data-glocate title="定位到原图位置">📍</button>`;
-
-  // 3 槽平移轨道：-100vw - gap(24px) | 0 | 100vw + gap(24px)
-  box.innerHTML=`<div class="lightbox-tools">${locateBtn}${counter}<button data-zout title="缩小">−</button><button data-zreset title="重置">100%</button><button data-zin title="放大">＋</button><button class="lightbox-close" title="关闭">×</button></div>${navBtns}<div class="lightbox-viewport"><div class="lightbox-track"><div class="lightbox-slot slot-prev"></div><div class="lightbox-slot slot-curr"><img class="lightbox-img" src="${src}" alt="大图"></div><div class="lightbox-slot slot-next"></div></div></div>`;
-
-  const viewport=box.querySelector('.lightbox-viewport');
-  const track=box.querySelector('.lightbox-track');
-  const slotPrev=box.querySelector('.slot-prev');
-  const slotCurr=box.querySelector('.slot-curr');
-  const slotNext=box.querySelector('.slot-next');
-
-  const img=()=>slotCurr.querySelector('.lightbox-img');
-  
-  const applyZoom=()=>{ const im=img(); if(im){ im.style.transform=`translate3d(${x}px, ${y}px, 0) scale(${zoom})`; im.style.cursor=zoom>1?'grab':'zoom-in'; } };
-  const resetZoom=()=>{zoom=1;x=0;y=0;applyZoom()};
-  
-  const close=()=>{box.remove(); if(!document.querySelector('.lightbox')){document.documentElement.classList.remove('lightbox-open'); document.body.classList.remove('lightbox-open'); document.body.style.transform=''; document.documentElement.style.transform=''}};
-  const updateCounter=()=>{ const c=box.querySelector('.lightbox-counter-inline span'); if(c) c.textContent=String(gPos+1); };
-
-  function renderSlots(){
-    // 渲染 prev
-    if(gPos>0){
-      slotPrev.innerHTML=`<img class="lightbox-img" src="${gList[gPos-1]}" alt="上一张">`;
-    } else {
-      slotPrev.innerHTML='';
-    }
-    // 渲染 next
-    if(gPos<gList.length-1){
-      slotNext.innerHTML=`<img class="lightbox-img" src="${gList[gPos+1]}" alt="下一张">`;
-    } else {
-      slotNext.innerHTML='';
-    }
-  }
-  renderSlots();
-
-  function locateCurrent(){
-    const targetEl = (gEls && gEls[gPos]) || null;
-    close();
-    if(targetEl && targetEl.nodeType){
-      highlightAndScrollTo(targetEl);
-    } else {
-      const match = document.querySelector(`img.zoomable[data-full="${CSS.escape(gList[gPos])}"], img.zoomable[src="${CSS.escape(gList[gPos])}"], [data-img-open="${CSS.escape(gList[gPos])}"]`);
-      if(match) highlightAndScrollTo(match);
-    }
-  }
-
-  // 轨道平移动画（420ms，极度平滑的自然减速曲线）
-  function slideTo(targetPos, dur=420){
-    if(isTransitioning) return;
-    isTransitioning=true;
-    const diff = targetPos - gPos; // +1: 下一张, -1: 上一张, 0: 回原位
-    const slotW = window.innerWidth + 24;
-    const targetTranslate = -diff * slotW;
-
-    track.style.transition = `transform ${dur}ms cubic-bezier(0.16, 1, 0.3, 1)`;
-    track.style.transform = `translate3d(${targetTranslate}px, 0, 0)`;
-
-    setTimeout(()=>{
-      track.style.transition = 'none';
-      if(diff !== 0){
-        gPos = targetPos;
-        slotCurr.innerHTML = `<img class="lightbox-img" src="${gList[gPos]}" alt="大图">`;
-        updateCounter();
-        renderSlots();
-      }
-      track.style.transform = 'translate3d(0, 0, 0)';
-      zoom=1; x=0; y=0;
-      isTransitioning=false;
-      isSwiping=false;
-      applyZoom();
-    }, dur + 10);
-  }
-
-  function go(dir){
-    if(gList.length<2 || isTransitioning) return;
-    const ni=gPos+dir;
-    if(ni<0 || ni>=gList.length) return;
-    slideTo(ni, 420);
-  }
-
-  const dist=(a,b)=>Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
-  const mid=(a,b)=>({clientX:(a.clientX+b.clientX)/2,clientY:(a.clientY+b.clientY)/2});
-  const zoomAt=(newZoom,cx,cy)=>{newZoom=clamp(newZoom,.5,6); const im=img(); if(!im)return; const rect=im.getBoundingClientRect(); const ox=cx-(rect.left+rect.width/2); const oy=cy-(rect.top+rect.height/2); if(zoom!==0){x-=ox*(newZoom/zoom-1); y-=oy*(newZoom/zoom-1)} zoom=newZoom; applyZoom()};
-
-  box.onclick=e=>{
-    if(e.target.closest('[data-glocate]')){locateCurrent();return}
-    if(e.target.closest('[data-gprev]')){go(-1);return}
-    if(e.target.closest('[data-gnext]')){go(1);return}
-    if(e.target===box||e.target===viewport||e.target.closest('.lightbox-close')) close();
-    if(e.target.closest('[data-zin]')) zoomAt(zoom+.25, innerWidth/2, innerHeight/2);
-    if(e.target.closest('[data-zout]')) zoomAt(zoom-.25, innerWidth/2, innerHeight/2);
-    if(e.target.closest('[data-zreset]')) resetZoom();
-  };
-
-  box.addEventListener('wheel',e=>{e.preventDefault(); zoomAt(zoom*(e.deltaY<0?1.12:.88), e.clientX, e.clientY)},{passive:false});
-  box.addEventListener('dblclick',e=>{e.preventDefault(); clearTimeout(clickTimer); if(zoom>1.05) resetZoom(); else zoomAt(2.5,e.clientX,e.clientY)});
-
-  box.addEventListener('pointerdown',e=>{
-    if(!e.target.closest('.lightbox-img') || isTransitioning) return;
-    e.preventDefault();
-    pointers.set(e.pointerId,{clientX:e.clientX,clientY:e.clientY});
-    if(pointers.size===1){
-      tapStart={x:e.clientX,y:e.clientY,t:Date.now(),moved:false};
-      isSwiping=false;
-      track.style.transition='none';
-    }
-    img()?.setPointerCapture?.(e.pointerId);
-    if(pointers.size===1 && zoom>1){
-      dragStart={sx:e.clientX,sy:e.clientY,bx:x,by:y};
-      const im=img(); if(im)im.style.cursor='grabbing';
-    }
-    if(pointers.size===2){
-      tapStart=null; isSwiping=false;
-      track.style.transform='translate3d(0, 0, 0)';
-      let ps=[...pointers.values()];
-      pinchStart={d:dist(ps[0],ps[1]),z:zoom,bx:x,by:y,m:mid(ps[0],ps[1])};
-    }
-  },{passive:false});
-
-  box.addEventListener('pointermove',e=>{
-    if(!pointers.has(e.pointerId) || isTransitioning) return;
-    e.preventDefault();
-    pointers.set(e.pointerId,{clientX:e.clientX,clientY:e.clientY});
-    
-    // 双指缩放
-    if(pointers.size===2 && pinchStart){
-      let ps=[...pointers.values()]; let m=mid(ps[0],ps[1]);
-      zoom=clamp(pinchStart.z*dist(ps[0],ps[1])/Math.max(1,pinchStart.d),.5,6);
-      x=pinchStart.bx+(m.clientX-pinchStart.m.clientX);
-      y=pinchStart.by+(m.clientY-pinchStart.m.clientY);
-      applyZoom(); return;
-    }
-
-    // 放大后单指拖拽图片自身
-    if(pointers.size===1 && zoom>1.05 && dragStart){
-      x=dragStart.bx+(e.clientX-dragStart.sx);
-      y=dragStart.by+(e.clientY-dragStart.sy);
-      applyZoom(); return;
-    }
-
-    // 1倍率下滑动整个轨道（100% 真实物理跟手）
-    if(pointers.size===1 && zoom<=1.05 && tapStart){
-      const dx=e.clientX-tapStart.x, dy=e.clientY-tapStart.y;
-      if(Math.abs(dx)>6 || Math.abs(dy)>6) tapStart.moved=true;
-
-      if(!isSwiping && Math.abs(dx)>8 && Math.abs(dx)>Math.abs(dy)*1.2 && gList.length>1){
-        isSwiping=true;
-      }
-
-      if(isSwiping){
-        let moveX=dx;
-        // 边界阻尼感
-        if((gPos===0 && dx>0) || (gPos===gList.length-1 && dx<0)){
-          moveX = dx * 0.35;
-        }
-        track.style.transform=`translate3d(${moveX}px, 0, 0)`;
-      }
-    }
-  },{passive:false});
-
-  const end=e=>{
-    if(!pointers.has(e.pointerId)) return;
-    pointers.delete(e.pointerId);
-    
-    if(isSwiping){
-      const dx=e.clientX-tapStart.x;
-      const dt=Date.now()-tapStart.t;
-      const velocity=Math.abs(dx)/Math.max(1,dt); // 速度像素/毫秒
-      
-      const shouldSwitch = (Math.abs(dx) > window.innerWidth * 0.18) || (velocity > 0.45 && Math.abs(dx) > 30);
-      const dir = dx < 0 ? 1 : -1;
-      const nextPos = gPos + dir;
-
-      if(shouldSwitch && nextPos >= 0 && nextPos < gList.length){
-        slideTo(nextPos, 420);
-      } else {
-        // 弹回当前
-        slideTo(gPos, 320);
-      }
-      tapStart=null; dragStart=null; pinchStart=null;
-      return;
-    }
-
-    const wasTap = tapStart && !tapStart.moved && (Date.now()-tapStart.t<300) && pointers.size===0;
-    dragStart=null; pinchStart=null;
-    const im=img(); if(im)im.style.cursor=zoom>1?'grab':'zoom-in';
-    if(wasTap && zoom<=1.05){
-      clearTimeout(clickTimer);
-      clickTimer=setTimeout(close,260);
-    }
-    tapStart=null;
-  };
-
-  box.addEventListener('pointerup',end);
-  box.addEventListener('pointercancel',end);
-  box.addEventListener('pointerleave',e=>{ if(pointers.has(e.pointerId)) end(e) });
-
-  document.addEventListener('keydown',function esc(e){
-    if(e.key==='Escape'){close(); document.removeEventListener('keydown',esc)}
-    else if(e.key==='ArrowLeft'){go(-1)}
-    else if(e.key==='ArrowRight'){go(1)}
-  });
-
-  (mount||document.body).appendChild(box); applyZoom();
-}
 let _ws=null, _wsTimer=null, _wsAlive=false;
 async function connectWs(){
+  if(!me) return;
   if(_ws&&(_ws.readyState===WebSocket.OPEN||_ws.readyState===WebSocket.CONNECTING))return;
   let proto=location.protocol==='https:'?'wss':'ws';
   // 取 WS token（兼容 X浏览器等 WebSocket 不带 cookie 的环境）
@@ -1168,7 +877,7 @@ async function connectWs(){
   ws.onclose=()=>{_wsAlive=false; if(_ws===ws)_ws=null; scheduleWs()};
   ws.onerror=()=>{try{ws.close()}catch{}};
 }
-function scheduleWs(){if(_wsTimer)return; _wsTimer=setTimeout(()=>{_wsTimer=null; connectWs()},2000)}
+function scheduleWs(){if(_wsTimer||!me)return; _wsTimer=setTimeout(()=>{_wsTimer=null; connectWs()},2000)}
 // 回到页面/网络恢复时：重连 + 补拉期间错过的消息（Chrome 后台挂起 socket 假死问题）
 let _resyncTimer=null;
 async function resyncOnResume(){
@@ -1223,6 +932,8 @@ function p2pStartSend(uid){
 
 /* 接收方：收到 offer 弹窗确认（一次确认所有文件） */
 function p2pHandleOffer(d){
+  // 已有传输进行中（无论发送方等待中还是接收中）：直接拒绝，避免状态被覆盖
+  if(_p2pPC||_p2pChannel||(_p2pRole&&_p2pTargetUid)){ try{ wsSend({type:'p2p_reject',to:d.from}) }catch(e){} return; }
   _p2pRole='receiver'; _p2pTargetUid=d.from;
   var files=d.files||[];
   var f0=files[0]||{};
@@ -1238,6 +949,7 @@ function p2pHandleOffer(d){
   showDialog(dlg);
 }
 function p2pAccept(){
+  if(!_p2pIncoming){ closeDialog($('#p2pReceiveDialog')); return; }
   closeDialog($('#p2pReceiveDialog'));
   wsSend({type:'p2p_accept',to:_p2pTargetUid});
   // 接收方创建 RTCPeerConnection，等对方的 SDP
@@ -1326,16 +1038,13 @@ function p2pSendNextFile(){
       setTimeout(p2pSendNextFile,300);
       return;
     }
+    // 背压：缓冲区超过 4MB 时原地等待重试，不跳过分片（跳过会丢数据）
+    if(_p2pChannel.bufferedAmount>4*1024*1024){ setTimeout(readChunk,20); return; }
     const slice=_p2pFile.slice(_p2pOffset,_p2pOffset+CHUNK);
     _p2pReader.onload=()=>{
-      if(_p2pChannel&&_p2pChannel.readyState==='open'){
-        if(_p2pChannel.bufferedAmount>4*1024*1024){
-          setTimeout(()=>{_p2pOffset+=CHUNK;updateP2pProgress();readChunk()},20);
-        }else{
-          _p2pChannel.send(_p2pReader.result);
-          _p2pOffset+=CHUNK;updateP2pProgress();readChunk();
-        }
-      }
+      if(!_p2pChannel||_p2pChannel.readyState!=='open') return;
+      _p2pChannel.send(_p2pReader.result);
+      _p2pOffset+=CHUNK; updateP2pProgress(); readChunk();
     };
     _p2pReader.readAsArrayBuffer(slice);
   }
@@ -1354,8 +1063,9 @@ function updateP2pProgress(){
 
 /* 接收方：收到分片 */
 function p2pOnChunk(e){
+  if(!_p2pIncoming) return;
   if(typeof e.data==='string'){
-    const meta=JSON.parse(e.data);
+    let meta; try{ meta=JSON.parse(e.data); }catch(err){ return; }
     if(meta.start){
       // 新文件开始
       _p2pIncoming.chunks=[]; _p2pIncoming.received=0;
@@ -1465,7 +1175,16 @@ document.addEventListener('click', e => {
 
 // ===== 置顶公告加载 =====
 let _pinnedList = [], _pinnedIdx = 0, _pinnedTimer = null;
-async function loadPinnedBanner(){
+let _pinnedReqAt=0;
+async function loadPinnedBanner(force){
+  const banner=$('#pinnedBanner');
+  if(chatMode==='private'){ if(banner) banner.classList.add('hidden'); return; }
+  const now=Date.now();
+  if(!force && now-_pinnedReqAt<15000) return;
+  _pinnedReqAt=now;
+  return _loadPinnedBannerNow();
+}
+async function _loadPinnedBannerNow(){
   try{
     const d = await api('/api/messages/pinned');
     _pinnedList = (d.pinned || []).filter(p => p && !p.withdrawn && !p.deleted);
@@ -1473,7 +1192,7 @@ async function loadPinnedBanner(){
     if(!banner) return;
     if(!_pinnedList.length || chatMode === 'private'){
       banner.classList.add('hidden');
-      if(_pinnedTimer) clearInterval(_pinnedTimer);
+      if(_pinnedTimer){ clearInterval(_pinnedTimer); _pinnedTimer=null; }
       return;
     }
     renderCurrentPin();
@@ -1502,24 +1221,6 @@ $('#pinnedContent') && ($('#pinnedContent').onclick = () => {
 $('#closePinnedBtn') && ($('#closePinnedBtn').onclick = () => { $('#pinnedBanner')?.classList.add('hidden'); });
 
 // ===== 轻量语法高亮 =====
-function highlightCodeSyntax(code, ext){
-  let esc = escapeHtml(code);
-  if(ext === 'json'){
-    return esc.replace(/("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g, match => {
-      let cls = 'hl-num';
-      if(/^"/.test(match)){ cls = /:$/.test(match) ? 'hl-key' : 'hl-str'; }
-      else if(/true|false/.test(match)){ cls = 'hl-bool'; }
-      else if(/null/.test(match)){ cls = 'hl-null'; }
-      return `<span class="${cls}">${match}</span>`;
-    });
-  }
-  // 通用关键词、字符串、注释
-  return esc
-    .replace(/(#|\/\/)(.*)$/gm, '<span class="hl-cmt">$&</span>')
-    .replace(/(["'`])(?:(?=(\\?))\2.)*?\1/g, '<span class="hl-str">$&</span>')
-    .replace(/\b(def|class|function|const|let|var|return|if|else|elif|for|while|import|from|export|async|await|try|catch|except|finally|public|private|static|void|int|str|bool|SELECT|INSERT|UPDATE|DELETE|FROM|WHERE)\b/g, '<span class="hl-kw">$&</span>')
-    .replace(/\b(\d+)\b/g, '<span class="hl-num">$&</span>');
-}
 
 
 // 保证点击引用卡片 100% 触发跳转定位
